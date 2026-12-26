@@ -17,6 +17,7 @@ import { resolveTuiStartupEnvironmentOption } from "../../src/cli/environment.js
 import { runTuiCli } from "../../src/cli/main.js";
 import { launchTui } from "../../src/tui/launcher.js";
 import { createTuiApp } from "../../src/tui/app.js";
+import { TuiDelegationAccess } from "../../src/runtime/adapters/delegation-access.js";
 import { TuiChatLayout } from "../../src/tui/shell/chat-layout.js";
 import type {
   TuiModel,
@@ -11221,6 +11222,287 @@ describe("createTuiApp", () => {
     ).toBe("question-other-session");
 
     await app.stop();
+  });
+
+  describe("Bunny task questionnaire recovery", () => {
+    function fixture(defaultAgentName = "bunny") {
+      const runtime = createRuntime();
+      const terminal = new FakeTerminal();
+      const root = {
+        sessionId: "root",
+        agentName: defaultAgentName,
+        workspaceDir: "/workspace",
+      };
+      const pending = new Map<string, TuiQuestionnaireRequest>();
+      function ask(sessionId: string, agentName = "mavis") {
+        pending.set(sessionId, {
+          schemaVersion: 2,
+          id: `ask-${sessionId}`,
+          requester: { sessionId, agentName, runId: `turn-${sessionId}` },
+          purpose: "goal",
+          mode: "questionnaire",
+          presentation: {
+            replaceComposer: true,
+            showProgress: true,
+            allowBackNavigation: true,
+          },
+          steps: [
+            {
+              id: "format",
+              question: `Format for ${sessionId}?`,
+              selectionMode: "single",
+              options: [
+                { id: "md", label: "Markdown" },
+                { id: "text", label: "Plain text" },
+              ],
+              allowOther: false,
+              otherPlaceholder: "",
+              required: true,
+            },
+          ],
+        });
+      }
+      vi.mocked(runtime.listSessions).mockResolvedValue([root]);
+      vi.mocked(runtime.getSession).mockResolvedValue(root);
+      const member = (sessionId: string, parentSessionId = "root") => ({
+        sessionId,
+        parentSessionId,
+        agentName: "mavis",
+        status: "waiting" as const,
+        waitingReason: "questionnaire" as const,
+      });
+      vi.mocked(runtime.getDelegationSnapshot).mockResolvedValue({
+        schemaVersion: 1,
+        rootSessionId: root.sessionId,
+        members: [
+          member("foreign", "other-root"),
+          { ...member("approval"), waitingReason: "permission" },
+          member("worker"),
+          member("nested", "worker"),
+        ],
+      });
+      vi.mocked(runtime.getPendingQuestionnaire).mockImplementation(async (name, id) => {
+        const request = pending.get(id);
+        return request?.requester?.agentName === name ? request : undefined;
+      });
+      const app = createTuiApp({
+        runtime,
+        terminal,
+        defaultAgentName,
+        version: "0.1.0",
+        workspaceDir: "/workspace",
+      });
+      return { app, ask, runtime, terminal, pending };
+    }
+
+    it("opens a waiting task's picker on the main chat and sends a keyboard choice to its owner once", async () => {
+      const { app, ask, runtime, terminal } = fixture();
+      ask("worker");
+      ask("foreign");
+      ask("approval");
+      app.start();
+      try {
+        await app.ready;
+        await app.openSession("root");
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+        expect(app.controller.snapshot().session?.sessionId).toBe("root");
+        expect(app.transcript.get("question:ask-worker")?.status).toBe("blocked");
+        terminal.input?.("2");
+        await vi.waitFor(() => expect(app.interaction.isActive()).toBe(false));
+        expect(runtime.replyQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+          "mavis",
+          "ask-worker",
+          [{ stepId: "format", selectedOptionIds: ["text"], selectedOther: false }],
+        );
+        const reads = vi
+          .mocked(runtime.getPendingQuestionnaire)
+          .mock.calls.map(([, id]) => id);
+        expect(reads).not.toContain("foreign");
+        expect(reads).not.toContain("approval");
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("recovers a nested task on event-stream reconciliation without replaying an ask", async () => {
+      const { app, ask, runtime } = fixture();
+      // Exercise the real idle-session probe and Bunny's parentless assignment links.
+      const access = new TuiDelegationAccess({
+        defaultAgentName: "bunny",
+        abortSession: runtime.abortSession,
+        getPendingQuestionnaire: runtime.getPendingQuestionnaire,
+        listSessionPage: async () => ({
+          sessions: [
+            {
+              sessionId: "worker",
+              purpose: "bunny-assignment:root",
+              sessionType: "branch",
+              status: "idle",
+              agentName: "mavis",
+            },
+            {
+              sessionId: "nested",
+              purpose: "bunny-assignment:worker",
+              sessionType: "branch",
+              status: "idle",
+              agentName: "mavis",
+            },
+          ],
+          hasMore: false,
+        }),
+      });
+      vi.mocked(runtime.getDelegationSnapshot).mockImplementation((id) =>
+        access.getSnapshot(id),
+      );
+      await app.ready;
+      await app.openSession("root");
+      expect(app.interaction.isActive()).toBe(false);
+      ask("nested");
+      app.start();
+      try {
+        await vi.waitFor(() =>
+          expect(app.interaction.current()?.render(100).join("\n")).toContain(
+            "Format for nested?",
+          ),
+        );
+        expect(app.transcript.get("question:ask-nested")?.status).toBe("blocked");
+        await app.submit("/q1 1");
+        expect(runtime.replyQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+          "mavis",
+          "ask-nested",
+          [{ stepId: "format", selectedOptionIds: ["md"], selectedOther: false }],
+        );
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it.each(["questionnaire.dismiss", "questionnaire.superseded"] as const)(
+      "clears a recovered picker on a matching child %s received from another client",
+      async (type) => {
+        const { app, ask, runtime, pending } = fixture();
+        ask("worker");
+        const { promise: closed, resolve: close } = Promise.withResolvers<void>();
+        vi.mocked(runtime.watchEvents).mockImplementation(async function* watchEvents(signal) {
+          await closed;
+          yield runtimeEvent({
+            type,
+            timestamp: Date.now(),
+            source: "runtime",
+            payload: { sessionId: "worker", requestId: "ask-worker" },
+          });
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+        });
+        await app.ready;
+        await app.openSession("root");
+        app.start();
+        try {
+          await vi.waitFor(() => expect(app.state.snapshot().connection.phase).toBe("live"));
+          expect(app.interaction.isActive()).toBe(true);
+          pending.delete("worker");
+          vi.mocked(runtime.getDelegationSnapshot).mockResolvedValue({
+            schemaVersion: 1,
+            rootSessionId: "root",
+            members: [],
+          });
+          close();
+          await vi.waitFor(() => expect(app.interaction.isActive()).toBe(false));
+          expect(app.transcript.get("question:ask-worker")?.status).toBe("resolved");
+          expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+        } finally {
+          close();
+          await app.stop();
+        }
+      },
+    );
+
+    it("keeps permission approval ahead of the recovered task question", async () => {
+      const { app, ask, runtime } = fixture();
+      ask("worker");
+      vi.mocked(runtime.listPendingPermissions).mockResolvedValue([
+        {
+          agentName: "mavis",
+          sessionId: "approval",
+          requestId: "approve-1",
+          toolName: "read",
+        },
+      ]);
+      await app.ready;
+      try {
+        await app.openSession("root");
+        await app.submit("/q1 1");
+        expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+        await app.submit("/allow");
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("ignores a mismatched requester and a non-questionnaire decision", async () => {
+      const { app, ask, pending } = fixture();
+      ask("foreign");
+      ask("nested");
+      pending.set("worker", pending.get("foreign")!);
+      pending.set("nested", { ...pending.get("nested")!, mode: "plan" });
+      await app.ready;
+      try {
+        await app.openSession("root");
+        expect(app.interaction.isActive()).toBe(false);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("gives the main question priority then advances past closed requests to other waiting tasks", async () => {
+      const { app, ask, runtime } = fixture();
+      ask("root", "bunny");
+      ask("worker");
+      ask("nested");
+      await app.ready;
+      try {
+        await app.openSession("root");
+        for (const id of ["root", "worker", "nested"]) {
+          await vi.waitFor(() =>
+            expect(app.interaction.current()?.render(100).join("\n")).toContain(
+              `Format for ${id}?`,
+            ),
+          );
+          await app.submit("/q1 1");
+        }
+        expect(vi.mocked(runtime.replyQuestionnaire).mock.calls.map(([, id]) => id)).toEqual([
+          "ask-root",
+          "ask-worker",
+          "ask-nested",
+        ]);
+        expect(app.interaction.isActive()).toBe(false);
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("leaves the regular TUI on its own session", async () => {
+      const { app, ask, runtime } = fixture("mavis");
+      ask("worker");
+      await app.ready;
+      try {
+        await app.openSession("root");
+        expect(app.interaction.isActive()).toBe(false);
+        expect(runtime.getPendingQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+          "mavis",
+          "root",
+        );
+      } finally {
+        await app.stop();
+      }
+    });
   });
 
   it("surfaces only descendant permissions while keeping explicit Deny separate from Stop", async () => {

@@ -295,12 +295,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
   const runtimeStateCoordinator = new TuiRuntimeStateCoordinator({
     runtime: options.runtime,
     stateStore,
-    defaultAgentName,
-    resolveSessionAgentName: (sessionId) => {
-      const snapshot = controller.snapshot();
-      if (snapshot.session?.sessionId === sessionId) return snapshot.session.agentName;
-      return snapshot.sessions.find((session) => session.sessionId === sessionId)?.agentName;
-    },
+    readPendingQuestionnaire: (sessionId) => interactionFlow.readPendingQuestionnaire(sessionId),
     permissionSessionScope: (sessionId) => delegationFlow.permissionSessionScope(sessionId),
     queueEnabled: productFeatures.queue,
   });
@@ -337,6 +332,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       );
     },
     ...delegationFlow.permissionResolvers(liveRunId),
+    waitingQuestionOwners: () => delegationFlow.waitingQuestionOwners(),
     stopTurn: () => {
       void abortLiveTurn();
     },

@@ -1,5 +1,6 @@
 import { BUNNY_TUI_AGENT_NAME, MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../../../product-context.js';
 import type {
+  TuiDelegatedAgent,
   TuiInteractionPort,
   TuiPendingPermission,
   TuiPermissionDecision,
@@ -81,6 +82,7 @@ export interface TuiInteractionFlowOptions {
   readonly isStopped?: () => boolean;
   readonly notify?: (kind: TuiTerminalNotificationKind, key: string) => void;
   readonly permissionSessionScope?: (activeSessionId: string) => ReadonlySet<string>;
+  readonly waitingQuestionOwners: () => readonly TuiDelegatedAgent[];
   readonly permissionOwnerTurnId?: (ownerSessionId: string) => string | undefined;
   readonly stopTurn: () => void;
   readonly keybindings?: TuiKeybindingRegistry;
@@ -135,8 +137,8 @@ export class TuiInteractionFlow {
     const questionnaire = this.questionnaire();
     if (questionnaire) {
       const ownerSessionId =
-        questionnaire.sessionId ??
         questionnaire.request.requester?.sessionId ??
+        questionnaire.sessionId ??
         this.options.controller.snapshot().session?.sessionId;
       if (
         interactionOwnsTurn(
@@ -180,8 +182,8 @@ export class TuiInteractionFlow {
     const questionnaire = this.questionnaire();
     if (!questionnaire?.request.id) return undefined;
     const ownerSessionId =
-      questionnaire.sessionId ??
       questionnaire.request.requester?.sessionId ??
+      questionnaire.sessionId ??
       this.options.controller.snapshot().session?.sessionId;
     const ownerTurnId = questionnaire.request.requester?.runId;
     return {
@@ -213,6 +215,15 @@ export class TuiInteractionFlow {
       this.clearAgentSubmission();
     }
     this.hidePanel();
+    const question = this.questionnaire();
+    if (
+      this.defaultAgentName === BUNNY_TUI_AGENT_NAME &&
+      question?.request.requester?.sessionId &&
+      question.request.requester.sessionId !== question.sessionId &&
+      !this.options.transcript.get(`question:${question.request.id}`)
+    ) {
+      this.projectQuestionnaire(question, false);
+    }
     this.showPending();
     this.options.onChanged();
   }
@@ -358,6 +369,59 @@ export class TuiInteractionFlow {
     this.notifyPendingInteraction('permission-required', `permission:${request.requestId}`);
   }
 
+  /** Session activation and stream reconciliation must choose the same pending decision. */
+  async readPendingQuestionnaire(sessionId: string): Promise<ActiveTuiQuestionnaire | undefined> {
+    const agentName = this.resolveSessionAgentName(sessionId);
+    const request = await this.options.runtime.getPendingQuestionnaire(agentName, sessionId);
+    if (request) {
+      return createActiveQuestionnaire(
+        request,
+        sessionId,
+        request.requester?.agentName ?? agentName,
+      );
+    }
+    return this.readTaskQuestionnaire(sessionId);
+  }
+
+  private async readTaskQuestionnaire(
+    sessionId: string,
+  ): Promise<ActiveTuiQuestionnaire | undefined> {
+    if (this.defaultAgentName !== BUNNY_TUI_AGENT_NAME || !this.isActiveSession(sessionId)) return;
+    const owners = this.options.waitingQuestionOwners();
+    if (!owners.length) return;
+    const scope = this.permissionSessionScope(sessionId);
+    const currentOwner = this.questionnaire()?.request.requester?.sessionId;
+    // Keep an in-progress answer on reconnect even if the task list was reordered.
+    const candidates = currentOwner
+      ? [...owners].sort(
+          (a, b) => Number(b.sessionId === currentOwner) - Number(a.sessionId === currentOwner),
+        )
+      : owners;
+    // A waiting reason is only a hint. Re-read the request in its owning Session in case
+    // another client answered it, and keep the selected Session as its presentation surface.
+    for (const owner of candidates) {
+      if (owner.sessionId === sessionId || !scope.has(owner.sessionId)) continue;
+      const agent = owner.agentName ?? this.defaultAgentName;
+      const request = await this.options.runtime
+        .getPendingQuestionnaire(agent, owner.sessionId)
+        .catch(() => undefined);
+      if (!this.isActiveSession(sessionId)) return;
+      const view = selectSessionView(this.options.stateStore.snapshot(), sessionId);
+      if (
+        !request?.id ||
+        request.requester?.sessionId !== owner.sessionId ||
+        (request.requester.agentName && request.requester.agentName !== agent) ||
+        (request.mode && request.mode !== 'questionnaire') ||
+        view?.closedQuestionnaireIds.has(request.id) ||
+        !this.permissionSessionScope(sessionId).has(owner.sessionId)
+      ) {
+        continue;
+      }
+      return createActiveQuestionnaire(request, sessionId, agent);
+    }
+    return undefined;
+  }
+
   async recover(sessionId: string): Promise<void> {
     if (this.isStopped()) return;
     this.hidePanel();
@@ -365,9 +429,8 @@ export class TuiInteractionFlow {
     const expectedPermissionRevision = initialView?.permissionRevision ?? 0;
     const expectedQuestionnaireRevision = initialView?.questionnaireRevision ?? 0;
     const previousQuestionnaire = initialView?.interactions.questionnaire;
-    const sessionAgentName = this.resolveSessionAgentName(sessionId);
     const [questionnaireResult, permissionsResult] = await Promise.allSettled([
-      this.options.runtime.getPendingQuestionnaire(sessionAgentName, sessionId),
+      this.readPendingQuestionnaire(sessionId),
       this.options.runtime.listPendingPermissions(),
     ]);
     if (this.isStopped() || this.options.controller.snapshot().session?.sessionId !== sessionId) {
@@ -397,14 +460,7 @@ export class TuiInteractionFlow {
       (selectSessionView(this.options.stateStore.snapshot(), sessionId)?.questionnaireRevision ??
         0) === expectedQuestionnaireRevision;
     if (questionnaireResult.status === 'fulfilled') {
-      const questionnaire = questionnaireResult.value;
-      action.questionnaire = questionnaire
-        ? createActiveQuestionnaire(
-            questionnaire,
-            sessionId,
-            questionnaire.requester?.agentName ?? sessionAgentName,
-          )
-        : null;
+      action.questionnaire = questionnaireResult.value ?? null;
     }
     this.options.stateStore.dispatch(action);
 
@@ -413,7 +469,9 @@ export class TuiInteractionFlow {
       if (questionnaire) {
         const projected = selectSessionView(this.options.stateStore.snapshot(), sessionId)
           ?.interactions.questionnaire;
-        if (projected?.request.id === questionnaire.id) this.projectQuestionnaire(projected);
+        if (projected?.request.id === questionnaire.request.id) {
+          this.projectQuestionnaire(projected);
+        }
       } else if (previousQuestionnaire) {
         // The question was answered or expired elsewhere: drop the pending-only
         // plan body along with settling the receipt.
@@ -618,10 +676,19 @@ export class TuiInteractionFlow {
             currentSessionId,
           )
         : undefined;
+    // By the time the close arrives, the task may already have left the refreshed graph.
+    const closingTaskQuestion =
+      this.defaultAgentName === BUNNY_TUI_AGENT_NAME &&
+      (event.type === 'questionnaire.dismiss' || event.type === 'questionnaire.superseded') &&
+      event.sessionId !== undefined &&
+      event.sessionId !== currentSessionId &&
+      event.requestId === this.questionnaire()?.request.id &&
+      event.sessionId === this.questionnaire()?.request.requester?.sessionId;
     if (
       event.sessionId !== currentSessionId &&
       !permissionPresentationSessionId &&
-      !questionnairePresentationSessionId
+      !questionnairePresentationSessionId &&
+      !closingTaskQuestion
     ) {
       return false;
     }
@@ -643,7 +710,11 @@ export class TuiInteractionFlow {
       if (event.requestId && active?.request.id === event.requestId) {
         this.updateQuestionTranscript(event.requestId, {
           status: 'resolved',
-          detail: event.type === 'questionnaire.dismiss' ? 'Dismissed.' : 'Superseded.',
+          detail: closingTaskQuestion
+            ? 'Question is no longer pending.'
+            : event.type === 'questionnaire.dismiss'
+              ? 'Dismissed.'
+              : 'Superseded.',
           updatedAtMs: Date.now(),
         });
         this.resolveQuestionnaire(active);
@@ -1377,6 +1448,19 @@ export class TuiInteractionFlow {
     }
     if (!this.permission()) this.hidePanel();
     this.options.onChanged();
+    if (sessionId && this.options.waitingQuestionOwners().length) {
+      void this.showNextTaskQuestionnaire(sessionId);
+    }
+  }
+
+  private async showNextTaskQuestionnaire(sessionId: string): Promise<void> {
+    const view = selectSessionView(this.options.stateStore.snapshot(), sessionId);
+    if (!view || view.interactions.questionnaire) return;
+    const next = await this.readTaskQuestionnaire(sessionId);
+    if (!next || !this.isActiveSession(sessionId)) return;
+    const current = selectSessionView(this.options.stateStore.snapshot(), sessionId);
+    if (current?.questionnaireRevision !== view.questionnaireRevision) return;
+    this.setQuestionnaire(next.request, sessionId, next.agentName);
   }
 
   private resolvePermission(request: TuiPendingPermission, presentationSessionId?: string): void {

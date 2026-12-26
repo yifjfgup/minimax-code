@@ -1,5 +1,6 @@
 import type {
   TuiActiveRunSnapshot,
+  TuiDelegatedAgent,
   TuiDelegationPort,
   TuiRuntimeEvent,
   TuiSession,
@@ -41,8 +42,8 @@ const DISPATCH_ADOPT_GRACE_MS = 120_000;
  * long to wait between them. The Runtime records a dispatched Task in its task
  * graph slightly after that Task's Session starts, so the first snapshot can miss
  * a child that is already asking the user something. A question that is dropped
- * here is dropped for good: nothing re-delivers the event, and only the current
- * Session is re-read on recovery. Bounded so an unrelated Session cannot make the
+ * here is not replayed: recovery can only find it once the Task appears in a
+ * fresh snapshot. Bounded so an unrelated Session cannot make the
  * event loop spin.
  */
 const INTERACTION_ADOPT_RETRIES = 3;
@@ -97,6 +98,7 @@ export class TuiDelegationFlow {
   private stopped = false;
   private rootSessionId: string | undefined;
   private memberIds = new Set<string>();
+  private questionOwners: TuiDelegatedAgent[] = [];
   private refreshErrorReported = false;
   private teamScreen: TuiFeatureScreenHandle | undefined;
   private tasksScreen: TuiFeatureScreenHandle | undefined;
@@ -198,6 +200,11 @@ export class TuiDelegationFlow {
     return this.projection.snapshot();
   }
 
+  /** Routing uses the Runtime agent name, never a sanitized display label. */
+  waitingQuestionOwners(): readonly TuiDelegatedAgent[] {
+    return this.questionOwners;
+  }
+
   /** Current canonical turn for an interaction owner in the selected Session tree. */
   ownerTurnId(sessionId: string, rootTurnId?: string): string | undefined {
     const current = this.options.currentSession();
@@ -269,6 +276,9 @@ export class TuiDelegationFlow {
     if (this.rootSessionId !== rootSessionId) this.backgroundTasks = [];
     this.rootSessionId = rootSessionId;
     this.memberIds = new Set(snapshot.members.map((member) => member.sessionId));
+    this.questionOwners = this.options.bunny
+      ? snapshot.members.filter((member) => member.waitingReason === 'questionnaire')
+      : [];
     const nowMs = Date.now();
     this.projection.replace(rootSessionId, snapshot.members, activeRuns, nowMs);
     for (const [sessionId, turnId] of durableSuccessfulTurns) {
@@ -505,8 +515,8 @@ export class TuiDelegationFlow {
         // Waiting is only worth it for a question, and only for a Session that could
         // still join. The root's own decisions are never members, and a dropped approval
         // is still recoverable because `listPendingPermissions()` is re-read by scope on
-        // activation. A question has no such list and nothing re-delivers its event, so
-        // losing it strands the Task on a question nobody can answer.
+        // activation. A question has no such list or event replay. Recovery depends on
+        // a later delegation snapshot discovering the waiting Task.
         const adoptable =
           event.type === 'questionnaire.ask' &&
           event.sessionId !== current.sessionId &&
@@ -863,6 +873,7 @@ export class TuiDelegationFlow {
     this.projection.reset();
     this.rootSessionId = undefined;
     this.memberIds = new Set();
+    this.questionOwners = [];
     this.backgroundTasks = [];
     this.rootRunActive = false;
     this.rootSettledAtMs = undefined;

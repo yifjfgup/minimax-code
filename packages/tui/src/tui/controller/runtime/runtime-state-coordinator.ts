@@ -4,7 +4,10 @@ import type {
   TuiQueuePort,
   TuiRuntimeEvent,
 } from '../../../runtime/port.js';
-import { createActiveQuestionnaire } from '../../interaction/questionnaire.js';
+import {
+  createActiveQuestionnaire,
+  type ActiveTuiQuestionnaire,
+} from '../../interaction/questionnaire.js';
 import { selectSessionView } from '../../state/selectors.js';
 import type { TuiAction, TuiEffect } from '../../state/actions.js';
 import type { TuiStateStore } from '../../state/store.js';
@@ -12,8 +15,9 @@ import type { TuiStateStore } from '../../state/store.js';
 export interface TuiRuntimeStateCoordinatorOptions {
   readonly runtime: TuiQueuePort & TuiInteractionPort & TuiActiveRunControlPort;
   readonly stateStore: TuiStateStore;
-  readonly defaultAgentName: string;
-  readonly resolveSessionAgentName?: (sessionId: string) => string | undefined;
+  readonly readPendingQuestionnaire: (
+    sessionId: string,
+  ) => Promise<ActiveTuiQuestionnaire | undefined>;
   readonly permissionSessionScope?: (sessionId: string) => ReadonlySet<string>;
   readonly queueEnabled: boolean;
 }
@@ -93,8 +97,6 @@ export class TuiRuntimeStateCoordinator {
     const expectedQueueRevision = initialView?.queueRevision ?? 0;
     const expectedPermissionRevision = initialView?.permissionRevision ?? 0;
     const expectedQuestionnaireRevision = initialView?.questionnaireRevision ?? 0;
-    const agentName =
-      this.options.resolveSessionAgentName?.(sessionId) ?? this.options.defaultAgentName;
     const [activeRunResult, queueResult, permissionsResult, questionnaireResult] =
       await Promise.allSettled([
         this.options.runtime.getActiveRun(sessionId),
@@ -102,7 +104,7 @@ export class TuiRuntimeStateCoordinator {
           ? this.options.runtime.listQueuedMessages(sessionId)
           : Promise.resolve(undefined),
         this.options.runtime.listPendingPermissions(),
-        this.options.runtime.getPendingQuestionnaire(agentName, sessionId),
+        this.options.readPendingQuestionnaire(sessionId),
       ]);
     const failures = [activeRunResult, queueResult, permissionsResult, questionnaireResult].flatMap(
       (result) => (result.status === 'rejected' ? [result.reason] : []),
@@ -163,14 +165,7 @@ export class TuiRuntimeStateCoordinator {
         ) ?? null;
     }
     if (questionnaireResult.status === 'fulfilled') {
-      const questionnaire = questionnaireResult.value;
-      interaction.questionnaire = questionnaire
-        ? createActiveQuestionnaire(
-            questionnaire,
-            sessionId,
-            questionnaire.requester?.agentName ?? agentName,
-          )
-        : null;
+      interaction.questionnaire = questionnaireResult.value ?? null;
     }
     if ('permission' in interaction || 'questionnaire' in interaction) {
       actions.push(interaction);
