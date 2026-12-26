@@ -81,12 +81,15 @@ export interface QuestionnaireRequestStore {
   supersedePendingBySession(sessionId: string, keepRequestId: string): Promise<string[]>;
   /** Expire stale non-Goal waits; Goal-owned waits keep their Goal lifecycle semantics. */
   expirePendingOlderThan(cutoff: number): Promise<number>;
+  /** Identity-only poll for clients whose event stream is process-local. */
+  listPendingSessionIds?(createdAtCutoff: number): Promise<readonly string[]>;
   findAllPendingForRecovery(): Promise<QuestionnaireRequestRecord[]>;
   findAnsweredPendingInject(): Promise<QuestionnaireRequestRecord[]>;
   findOwnedActionsPendingCompletion(): Promise<QuestionnaireRequestRecord[]>;
   findLatestPendingBySession(
     sessionId: string,
     createdAtCutoff?: number,
+    options?: { readonly legacyOnly?: boolean },
   ): Promise<QuestionnaireRequestRecord | null>;
   findLatestPlanReviewBySession(
     sessionId: string,
@@ -97,8 +100,8 @@ export interface QuestionnaireRequestStore {
     sessionId: string;
     requestIds: readonly string[];
   }): Promise<QuestionnaireRequestRecord[]>;
-  /** Pending UI request or answered reply whose direct admission is not acknowledged yet. */
+  /** Legacy pending UI request or answered reply whose direct admission is not acknowledged yet. */
   hasUnresolvedBySession(sessionId: string): Promise<boolean>;
-  /** Latest request regardless of terminal state; used by turn-admission identity guards. */
+  /** Latest legacy request regardless of terminal state; used by turn-admission identity guards. */
   findLatestBySession(sessionId: string): Promise<QuestionnaireRequestRecord | null>;
 }

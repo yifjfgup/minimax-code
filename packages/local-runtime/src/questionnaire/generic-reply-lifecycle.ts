@@ -68,7 +68,9 @@ export class QuestionnaireGenericReplyLifecycle {
     if (!persistedReply) {
       const settled = this.deps.store.settleReply
         ? await this.deps.store.settleReply(record.requestId, answeredAt, continuationReply, {
-            requirePending: ownedAction,
+            // Distinct clients may both have read "pending". Only the winner injects;
+            // recovery of an already persisted reply takes the branch above.
+            requirePending: true,
           })
         : await this.deps.store.markAnswered(record.requestId, answeredAt, continuationReply);
       if (!settled) {

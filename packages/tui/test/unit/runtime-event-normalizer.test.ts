@@ -2,6 +2,56 @@ import { describe, expect, it } from "vitest";
 import { normalizeTuiRuntimeEvent } from "../../src/runtime/event-normalizer.js";
 
 describe("normalizeTuiRuntimeEvent", () => {
+  it.each([
+    { sessionId: "other" },
+    { agentName: "other" },
+    { requestId: "other" },
+  ])("rejects mismatched questionnaire envelopes (%#)", (override) => {
+    const event = normalizeTuiRuntimeEvent({
+      type: "questionnaire.ask",
+      timestamp: 1,
+      source: "runtime",
+      payload: {
+        sessionId: "worker",
+        agentName: "mavis",
+        requestId: "ask",
+        ...override,
+        request: {
+          schemaVersion: 2,
+          id: "ask",
+          mode: "questionnaire",
+          steps: [],
+          requester: { sessionId: "worker", agentName: "mavis" },
+        },
+      },
+    });
+    expect(event.type).toBe("unknown");
+  });
+
+  it.each([
+    [{ status: "pending" }, "unknown"],
+    [{ status: "pending", dismissedAt: 42 }, "questionnaire.dismiss"],
+    [{ status: "answered" }, "questionnaire.dismiss"],
+    [{ status: "expired" }, "questionnaire.dismiss"],
+    [{ status: "superseded" }, "questionnaire.superseded"],
+    [{ status: "answered", requestId: "other" }, "unknown"],
+  ] as const)(
+    "projects only matching terminal or skipped state events (%#)",
+    (state, expected) => {
+      const event = normalizeTuiRuntimeEvent({
+        type: "questionnaire.state",
+        timestamp: 1,
+        source: "runtime",
+        payload: {
+          sessionId: "worker",
+          requestId: "ask",
+          state: { requestId: "ask", ...state },
+        },
+      });
+      expect(event.type).toBe(expected);
+    },
+  );
+
   it("normalizes actionable LLM retry metadata without exposing provider messages", () => {
     expect(
       normalizeTuiRuntimeEvent({

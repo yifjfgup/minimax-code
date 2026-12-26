@@ -4,6 +4,7 @@ import type {
   AskQuestionnaireStatus,
 } from '@mavis/shared/questionnaire';
 
+import type { DatabaseLike } from '../persistence/db.js';
 import type { LocalMessageChannelContext } from '../messages/input.js';
 import type { QuestionnaireRequestRecord } from './store.js';
 
@@ -14,6 +15,7 @@ export interface QuestionnaireRequestRow {
   msg_id?: string | null;
   origin_channel_context_json?: string | null;
   request_json?: string;
+  response_mode?: string | null;
   status?: string;
   created_at?: number;
   answered_at?: number | null;
@@ -22,17 +24,23 @@ export interface QuestionnaireRequestRow {
   dismissed_at?: number | null;
 }
 
-export const QUESTIONNAIRE_ROW_SELECT = `
-  request_id, session_id, agent_name, msg_id, origin_channel_context_json, request_json,
-  status, created_at, answered_at, reply_payload, injected_at, dismissed_at
-`;
+// Both databases have the same legacy columns. Only the Desktop schema may
+// also have response_mode. Project that one table, then decode the known
+// fields below; never add a migration to a shared user profile.
+export const QUESTIONNAIRE_ROW_SELECT = '*';
+export const QUALIFIED_QUESTIONNAIRE_ROW_SELECT = 'qr.*';
 
-export const QUALIFIED_QUESTIONNAIRE_ROW_SELECT = `
-  qr.request_id, qr.session_id, qr.agent_name, qr.msg_id, qr.origin_channel_context_json,
-  qr.request_json,
-  qr.status, qr.created_at, qr.answered_at, qr.reply_payload, qr.injected_at,
-  qr.dismissed_at
-`;
+/** Only legacy rows participate in replacement, expiry and legacy Goal gates. */
+export function legacyQuestionnairePredicate(db: DatabaseLike): string {
+  const column = db
+    .prepare(
+      "SELECT 1 FROM pragma_table_info('questionnaire_requests') WHERE name = 'response_mode'",
+    )
+    .get();
+  const json =
+    "CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.responseMode') IS NULL ELSE 1 END";
+  return column ? 'response_mode IS NULL AND ' + json : json;
+}
 
 export function toQuestionnaireRequestRecord(
   row: QuestionnaireRequestRow,
@@ -57,6 +65,10 @@ export function toQuestionnaireRequestRecord(
       status: 'expired',
       createdAt: Number(row.created_at ?? 0),
     };
+  }
+
+  if (row.response_mode === 'sync' || row.response_mode === 'async') {
+    request = { ...request, responseMode: row.response_mode };
   }
 
   let replyPayload: AskQuestionnaireReplyPayload | undefined;

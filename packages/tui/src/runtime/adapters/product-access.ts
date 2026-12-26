@@ -421,7 +421,8 @@ export class TuiProductAccess {
       : [undefined, { requests: [] }, {}];
     const decisionBlocked =
       started &&
-      (questionnaire.request !== undefined ||
+      ((questionnaire.request !== undefined &&
+        questionnaire.request.responseMode !== "async") ||
         (permissions.requests ?? []).some(
           (request) => request.sessionId === sessionId,
         ));

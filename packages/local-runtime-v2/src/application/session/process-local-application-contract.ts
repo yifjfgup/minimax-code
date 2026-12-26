@@ -190,6 +190,13 @@ export interface LocalRuntimeApplication {
   >;
   readonly mcpAuth?: McpAuthFacade;
   readonly questionnaires?: {
+    listPendingSessionIds?(): Promise<readonly string[] | undefined>;
+    getReceipt?(input: { agentName: string; requestId: string }): Promise<{
+      sessionId: string;
+      status: string;
+      dismissedAt?: number;
+      answers?: readonly AskQuestionnaireReplyAnswer[];
+    } | undefined>;
     getPending(input: {
       agentName: string;
       sessionId: string;

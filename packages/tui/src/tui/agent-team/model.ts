@@ -407,8 +407,7 @@ function resolveMemberStatus(
 ): TuiAgentTeamMemberStatus {
   if (status === 'failed') return 'failed';
   if (status === 'stopped') return 'stopped';
-  // A pending decision outranks the settled reading: `ask_user` and a tool approval both
-  // end the Turn, so the Session is idle while it waits and would otherwise read as done.
+  // A sync question can block a running Turn; a legacy question can block an idle Session.
   if (status === 'waiting') return 'waiting';
   if (status === 'completed') return 'done';
   if (activeRunState === 'terminal') return 'done';

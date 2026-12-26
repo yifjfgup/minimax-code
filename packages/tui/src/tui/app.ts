@@ -260,6 +260,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     append: appendLocalCell,
     setEditTranscriptBoundary: transcriptVisibility.hideFromSourceMessage,
     onAgentTeamChanged: (snapshot) => tasks.setAgentTeam(snapshot),
+    reconcileQuestions: (sessionId) => interactionFlow.reconcileBunnyQuestions(sessionId),
     onBackgroundTasksChanged: (backgroundTasks) => tasks.setBackgroundTasks(backgroundTasks),
     machineStatus: agentStatusEnabled,
     bunny: defaultAgentName === BUNNY_TUI_AGENT_NAME,

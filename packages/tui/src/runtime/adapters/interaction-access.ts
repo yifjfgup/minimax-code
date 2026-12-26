@@ -16,6 +16,8 @@ import type {
   TuiQueueSnapshot,
 } from '../port.js';
 import { buildTuiToolPreview } from '../tool-preview.js';
+import { isBunnyDesktopCompanion } from '../../product-context.js';
+import { submitDesktopChoice } from './desktop-questionnaire.js';
 import { normalizeTuiQuestionnaireRequest } from '../event-normalizer.js';
 
 export class TuiInteractionAccess {
@@ -151,6 +153,22 @@ export class TuiInteractionAccess {
 
   async getPlanModeCapabilities(): Promise<{ readonly entryEnabled: boolean }> {
     return this.cliService.getPlanModeCapabilities();
+  }
+
+  async replyDesktopQuestionnaire(
+    defaultAgentName: string,
+    request: TuiQuestionnaireRequest,
+    answers: TuiQuestionnaireReplyAnswer[],
+  ): Promise<boolean> {
+    if (!isBunnyDesktopCompanion(defaultAgentName)) {
+      throw new Error(
+        'Answer in MiniMax Desktop, or start Bunny on macOS with MCODE_BUNNY_DESKTOP_AX=1.',
+      );
+    }
+    return submitDesktopChoice(request, answers, {
+      pending: (agent, session) => this.getPendingQuestionnaire(agent, session),
+      receipt: (agent, id) => this.cliService.getQuestionnaireReceipt(agent, id),
+    });
   }
 
   async replyQuestionnaire(

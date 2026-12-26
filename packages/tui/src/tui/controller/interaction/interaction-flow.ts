@@ -190,8 +190,8 @@ export class TuiInteractionFlow {
       kind: questionnaire.request.mode === 'plan' ? 'plan' : 'questionnaire',
       requestId: questionnaire.request.id,
       submitting: this.isAgentSubmission(questionnaire.request.id),
-      // Ask/Plan ends the requesting turn before the user answers. Keep its
-      // durable identity instead of relying on an active controller turn.
+      // The requester can be a different Session or a parked legacy Turn.
+      // Its durable identity is independent of the active controller Turn.
       ...(ownerSessionId ? { ownerSessionId } : {}),
       ...(ownerTurnId ? { ownerTurnId } : {}),
     };
@@ -373,7 +373,8 @@ export class TuiInteractionFlow {
   async readPendingQuestionnaire(sessionId: string): Promise<ActiveTuiQuestionnaire | undefined> {
     const agentName = this.resolveSessionAgentName(sessionId);
     const request = await this.options.runtime.getPendingQuestionnaire(agentName, sessionId);
-    if (request) {
+    const view = selectSessionView(this.options.stateStore.snapshot(), sessionId);
+    if (request && !view?.closedQuestionnaireIds.has(request.id)) {
       return createActiveQuestionnaire(
         request,
         sessionId,
@@ -399,6 +400,7 @@ export class TuiInteractionFlow {
       : owners;
     // A waiting reason is only a hint. Re-read the request in its owning Session in case
     // another client answered it, and keep the selected Session as its presentation surface.
+    let next: ActiveTuiQuestionnaire | undefined;
     for (const owner of candidates) {
       if (owner.sessionId === sessionId || !scope.has(owner.sessionId)) continue;
       const agent = owner.agentName ?? this.defaultAgentName;
@@ -412,14 +414,56 @@ export class TuiInteractionFlow {
         request.requester?.sessionId !== owner.sessionId ||
         (request.requester.agentName && request.requester.agentName !== agent) ||
         (request.mode && request.mode !== 'questionnaire') ||
+        request.modePayload ||
         view?.closedQuestionnaireIds.has(request.id) ||
         !this.permissionSessionScope(sessionId).has(owner.sessionId)
       ) {
         continue;
       }
-      return createActiveQuestionnaire(request, sessionId, agent);
+      if (owner.sessionId === currentOwner) {
+        return createActiveQuestionnaire(request, sessionId, agent);
+      }
+      // The assignment graph is ordered by most recent activity, which can
+      // change on every poll. Prefer the earliest unanswered request on a cold start.
+      if (!next || (request.createdAt ?? Infinity) < (next.request.createdAt ?? Infinity)) {
+        next = createActiveQuestionnaire(request, sessionId, agent);
+      }
     }
-    return undefined;
+    return next;
+  }
+
+  /** A storage poll must not reset focus, partially entered answers or approval panels. */
+  async reconcileBunnyQuestions(sessionId: string): Promise<void> {
+    if (this.defaultAgentName !== BUNNY_TUI_AGENT_NAME || !this.isActiveSession(sessionId)) return;
+    const view = selectSessionView(this.options.stateStore.snapshot(), sessionId);
+    if (!view || this.submittingRequestId) return;
+    const active = view.interactions.questionnaire;
+    if (active && active.request.mode && active.request.mode !== 'questionnaire') return;
+    const canApply = () =>
+      this.isActiveSession(sessionId) &&
+      !this.submittingRequestId &&
+      selectSessionView(this.options.stateStore.snapshot(), sessionId)?.questionnaireRevision ===
+        view.questionnaireRevision;
+    if (active) {
+      // A missing member in a partial graph read is not proof of resolution. Check
+      // the original owner even after it has left the graph. Failed reads retry.
+      const owner = active.request.requester?.sessionId ?? sessionId;
+      const agent =
+        active.agentName ??
+        active.request.requester?.agentName ??
+        this.resolveSessionAgentName(owner);
+      const pending = await this.options.runtime.getPendingQuestionnaire(agent, owner);
+      if (!canApply() || pending?.id === active.request.id) return;
+      this.updateQuestionTranscript(active.request.id, {
+        status: 'resolved',
+        detail: 'Question is no longer pending.',
+        updatedAtMs: Date.now(),
+      });
+      this.resolveQuestionnaire(active);
+      return;
+    }
+    const next = await this.readPendingQuestionnaire(sessionId);
+    if (next && canApply()) this.setQuestionnaire(next.request, sessionId, next.agentName);
   }
 
   async recover(sessionId: string): Promise<void> {
@@ -470,7 +514,8 @@ export class TuiInteractionFlow {
         const projected = selectSessionView(this.options.stateStore.snapshot(), sessionId)
           ?.interactions.questionnaire;
         if (projected?.request.id === questionnaire.request.id) {
-          this.projectQuestionnaire(projected);
+          // showPending below constructs the picker once, after approval recovery.
+          this.projectQuestionnaire(projected, false);
         }
       } else if (previousQuestionnaire) {
         // The question was answered or expired elsewhere: drop the pending-only
@@ -695,6 +740,25 @@ export class TuiInteractionFlow {
     if (await this.continuation.handleEvent(event, currentSessionId)) return true;
     if (this.isStopped()) return false;
     if (event.type === 'questionnaire.ask') {
+      const active = this.questionnaire();
+      if (this.defaultAgentName === BUNNY_TUI_AGENT_NAME && event.sessionId !== currentSessionId) {
+        const owner = event.request.requester;
+        // Only ordinary questions may be lifted out of the Task. A second Worker
+        // must wait for this picker to settle, including while a reply is in flight.
+        if (
+          !owner ||
+          owner.sessionId !== event.sessionId ||
+          event.request.mode !== 'questionnaire' ||
+          event.request.modePayload
+        )
+          return false;
+        if (
+          active &&
+          (active.request.requester?.sessionId !== owner.sessionId ||
+            this.isAgentSubmission(active.request.id))
+        )
+          return true;
+      }
       this.setQuestionnaire(
         event.request,
         questionnairePresentationSessionId ?? currentSessionId,
@@ -704,6 +768,12 @@ export class TuiInteractionFlow {
     }
     if (event.type === 'questionnaire.dismiss' || event.type === 'questionnaire.superseded') {
       const active = this.questionnaire();
+      if (
+        active?.request.id === event.requestId &&
+        active.request.requester?.sessionId &&
+        active.request.requester.sessionId !== event.sessionId
+      )
+        return true;
       // Clear even when the request is no longer active (e.g. a newer ask already
       // replaced it): the pending-only plan body must not outlive its review.
       if (event.requestId) this.clearPlanReviewBody(event.requestId);
@@ -807,6 +877,11 @@ export class TuiInteractionFlow {
       return;
     }
     this.hidePanel();
+    const ownerId = state.request.requester?.sessionId;
+    const owner =
+      ownerId && ownerId !== state.sessionId
+        ? this.options.waitingQuestionOwners().find((item) => item.sessionId === ownerId)
+        : undefined;
     const picker = new TuiQuestionnairePicker(
       state,
       (index, answer) => {
@@ -841,6 +916,10 @@ export class TuiInteractionFlow {
       },
       {
         requestRender: this.options.onChanged,
+        ownerLabel:
+          ownerId && ownerId !== state.sessionId
+            ? `Task · ${owner?.task ?? owner?.agentName ?? state.agentName ?? 'Worker'} · ${ownerId.slice(-8)}`
+            : undefined,
         onSubmit: () => {
           picker.beginSubmitting();
           void this.submitQuestionnaire(state, false).catch((error: unknown) => {
@@ -1155,6 +1234,7 @@ export class TuiInteractionFlow {
     text: string,
     answerOptions: { interactive?: boolean } = {},
   ): Promise<void> {
+    if (!this.canAnswer(state)) return;
     const result = recordQuestionnaireAnswer(state, index, text);
     if (!result.ok) {
       this.options.append(result.message, 'warning');
@@ -1175,7 +1255,31 @@ export class TuiInteractionFlow {
     }
   }
 
+  private canAnswer(state: ActiveTuiQuestionnaire): boolean {
+    const active = this.questionnaire();
+    return (
+      !this.isStopped() &&
+      !this.permission() &&
+      !this.isAgentSubmission(state.request.id) &&
+      active?.request.id === state.request.id &&
+      active.sessionId === state.sessionId &&
+      active.request.requester?.sessionId === state.request.requester?.sessionId
+    );
+  }
+
   private requestQuestionnaireDismissal(state: ActiveTuiQuestionnaire): Promise<void> {
+    if (!this.canAnswer(state)) return Promise.resolve();
+    if (state.request.responseMode) {
+      this.updateQuestionTranscript(state.request.id, {
+        status: 'resolved',
+        title: 'Question hidden here',
+        detail: 'Still pending in MiniMax Desktop.',
+        content: '',
+        updatedAtMs: Date.now(),
+      });
+      this.resolveQuestionnaire(state);
+      return Promise.resolve();
+    }
     return this.withAgentSubmission(state.request.id, () =>
       this.settleQuestionnaireDismissal(state),
     );
@@ -1264,6 +1368,7 @@ export class TuiInteractionFlow {
     state: ActiveTuiQuestionnaire,
     skipUnanswered: boolean,
   ): Promise<void> {
+    if (!this.canAnswer(state)) return Promise.resolve();
     return this.withAgentSubmission(state.request.id, () =>
       this.settleQuestionnaireSubmission(state, skipUnanswered),
     );
@@ -1275,7 +1380,7 @@ export class TuiInteractionFlow {
   ): Promise<void> {
     const ownerSessionId = state.sessionId ?? this.options.controller.snapshot().session?.sessionId;
     this.updateQuestionTranscript(state.request.id, {
-      title: 'Answers sent',
+      title: 'Sending answers…',
       content: formatQuestionnaireAnswerSummary(state),
       ephemeral: true,
       updatedAtMs: Date.now(),

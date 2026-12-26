@@ -1751,6 +1751,7 @@ export interface QuestionnaireModePayload {
 export interface QuestionnaireRequestView {
   schemaVersion: number;
   id: string;
+  responseMode?: 'sync' | 'async';
   title?: string;
   tool?: QuestionnaireToolCall;
   requester?: QuestionnaireRequester;

@@ -11225,7 +11225,7 @@ describe("createTuiApp", () => {
   });
 
   describe("Bunny task questionnaire recovery", () => {
-    function fixture(defaultAgentName = "bunny") {
+    function setupBunnyRuntime(defaultAgentName: string) {
       const runtime = createRuntime();
       const terminal = new FakeTerminal();
       const root = {
@@ -11285,15 +11285,442 @@ describe("createTuiApp", () => {
         const request = pending.get(id);
         return request?.requester?.agentName === name ? request : undefined;
       });
+      return { ask, runtime, terminal, pending };
+    }
+
+    function fixture(defaultAgentName = "bunny") {
+      const setup = setupBunnyRuntime(defaultAgentName);
       const app = createTuiApp({
-        runtime,
-        terminal,
+        runtime: setup.runtime,
+        terminal: setup.terminal,
         defaultAgentName,
         version: "0.1.0",
         workspaceDir: "/workspace",
       });
-      return { app, ask, runtime, terminal, pending };
+      return { app, ...setup };
     }
+
+    it("opens the Bunny root without a prompt or --session and recovers a pending task", async () => {
+      const { ask, runtime, terminal } = setupBunnyRuntime("bunny");
+      runtime.listBackgroundTasks = vi.fn(async () => []);
+      ask("worker");
+      const dataDir = await mkdtemp(join(tmpdir(), "mcode-bunny-startup-"));
+      vi.mocked(runtime.createSession).mockResolvedValue({
+        sessionId: "root",
+        agentName: "bunny",
+        workspaceDir: "/workspace",
+      });
+      let app: ReturnType<typeof createTuiApp> | undefined;
+      vi.stubEnv("MCODE_TUI_DEFAULT_AGENT", "bunny");
+      const running = launchTui(
+        { version: "0.8.5", dataDir, terminal, workspaceDir: "/workspace" },
+        {
+          createObservability,
+          readTelemetryEnabled: () => false,
+          installProcessGuards: () => () => undefined,
+          loadRuntimeLifecycle: async () => ({
+            createTuiRuntime: async () => ({ adapter: runtime }) as never,
+            shutdownTuiRuntime: async () => false,
+          }),
+          loadUpdateApplication: async () =>
+            ({ inspect: async () => ({ status: "up-to-date" }) }) as never,
+          createApp: (options) => {
+            app = createTuiApp(options);
+            return app;
+          },
+          writeExitMessage: () => undefined,
+        },
+      );
+      try {
+        await vi.waitFor(() => expect(app?.editor.disableSubmit).toBe(false));
+        expect(app?.controller.snapshot().session?.sessionId).toBe("root");
+        expect(app?.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+        expect(runtime.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+        await app?.stop();
+        await running;
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it("probes started tasks while excluding failed, stopped and closed assignments", async () => {
+      const { app, ask, runtime } = fixture();
+      const access = new TuiDelegationAccess({
+        defaultAgentName: "bunny",
+        abortSession: runtime.abortSession,
+        getPendingQuestionnaire: runtime.getPendingQuestionnaire,
+        listSessionPage: async () => ({
+          sessions: ["worker", "failed", "stopped", "closed"].map(
+            (sessionId) => ({
+              sessionId,
+              sessionType: "branch" as const,
+              purpose: "bunny-assignment:root",
+              agentName: "mavis",
+              status:
+                sessionId === "worker" || sessionId === "closed"
+                  ? "started"
+                  : sessionId,
+              ...(sessionId === "closed"
+                ? { assignmentCompletionState: "completed" as const }
+                : {}),
+            }),
+          ),
+          hasMore: false,
+        }),
+      });
+      vi.mocked(runtime.getDelegationSnapshot).mockImplementation((id) =>
+        access.getSnapshot(id),
+      );
+      ask("worker");
+      try {
+        await app.ready;
+        await app.openSession("root");
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+        const reads = vi
+          .mocked(runtime.getPendingQuestionnaire)
+          .mock.calls.map(([, id]) => id);
+        expect(new Set(reads)).toEqual(new Set(["root", "worker"]));
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("offers an async question without reporting the running Worker as blocked", async () => {
+      const { app, ask, runtime, pending } = fixture();
+      const access = new TuiDelegationAccess({
+        defaultAgentName: "bunny",
+        abortSession: runtime.abortSession,
+        getPendingQuestionnaire: runtime.getPendingQuestionnaire,
+        listSessionPage: async () => ({
+          sessions: [
+            {
+              sessionId: "worker",
+              sessionType: "branch",
+              purpose: "bunny-assignment:root",
+              agentName: "mavis",
+              status: "started",
+            },
+          ],
+          hasMore: false,
+        }),
+      });
+      vi.mocked(runtime.getDelegationSnapshot).mockImplementation((id) =>
+        access.getSnapshot(id),
+      );
+      ask("worker");
+      pending.set("worker", {
+        ...pending.get("worker")!,
+        responseMode: "async",
+      });
+      try {
+        await app.ready;
+        await app.openSession("root");
+        expect((await access.getSnapshot("root")).members[0].status).toBe(
+          "running",
+        );
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("uses the pending owner index even beyond the legacy 64-probe limit", async () => {
+      const { ask, runtime } = setupBunnyRuntime("bunny");
+      ask("worker");
+      const access = new TuiDelegationAccess({
+        defaultAgentName: "bunny",
+        abortSession: runtime.abortSession,
+        getPendingQuestionnaire: runtime.getPendingQuestionnaire,
+        listPendingQuestionnaireSessionIds: async () => ["worker", "unrelated"],
+        listSessionPage: async () => ({
+          sessions: [
+            ...Array.from({ length: 80 }, (_, i) => `done-${i}`),
+            "worker",
+          ].map((sessionId, index) => ({
+            sessionId,
+            sessionType: "branch" as const,
+            purpose: "bunny-assignment:root",
+            agentName: "mavis",
+            status: "idle",
+            updatedAt: 1000 - index,
+          })),
+          hasMore: false,
+        }),
+      });
+      const snapshot = await access.getSnapshot("root");
+      expect(
+        snapshot.members.find((m) => m.sessionId === "worker")?.waitingReason,
+      ).toBe("questionnaire");
+      expect(runtime.getPendingQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+        "mavis",
+        "worker",
+      );
+    });
+
+    it("finds a new task on an idle root and clears an external answer without local events", async () => {
+      const { app, ask, runtime, pending } = fixture();
+      vi.mocked(runtime.getDelegationSnapshot).mockImplementation(
+        async (rootSessionId) => ({
+          schemaVersion: 1,
+          rootSessionId,
+          members: pending.has("worker")
+            ? [
+                {
+                  sessionId: "worker",
+                  parentSessionId: rootSessionId,
+                  agentName: "mavis",
+                  status: "waiting",
+                  waitingReason: "questionnaire",
+                },
+              ]
+            : [],
+        }),
+      );
+      runtime.listBackgroundTasks = vi.fn(async () => []);
+      vi.useFakeTimers();
+      try {
+        await app.ready;
+        await app.openSession("root");
+        app.start();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(app.state.snapshot().connection.phase).toBe("live");
+        expect(app.interaction.isActive()).toBe(false);
+        ask("worker");
+        await vi.advanceTimersByTimeAsync(4_000);
+        const panel = app.interaction.current();
+        expect(panel?.render(100).join("\n")).toContain("Format for worker?");
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(app.interaction.current()).toBe(panel);
+        pending.delete("worker");
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(app.interaction.isActive()).toBe(false);
+        expect(app.transcript.get("question:ask-worker")?.status).toBe(
+          "resolved",
+        );
+        expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+        expect(runtime.dismissQuestionnaire).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        await app.stop();
+      }
+    });
+
+    it("presents the oldest pending Task first across a reordered cold snapshot", async () => {
+      const { app, ask, pending, runtime } = fixture();
+      ask("worker");
+      ask("nested");
+      pending.set("nested", { ...pending.get("nested")!, createdAt: 100 });
+      pending.set("worker", { ...pending.get("worker")!, createdAt: 200 });
+      try {
+        await app.ready;
+        await app.openSession("root");
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for nested?",
+        );
+        await app.submit("/q1 2");
+        await vi.waitFor(() =>
+          expect(app.interaction.current()?.render(100).join("\n")).toContain(
+            "Format for worker?",
+          ),
+        );
+        expect(runtime.replyQuestionnaire).toHaveBeenCalledExactlyOnceWith(
+          "mavis",
+          "ask-nested",
+          [expect.objectContaining({ selectedOptionIds: ["text"] })],
+        );
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("only offers supported keyboard answers for a Desktop radio question", async () => {
+      const { app, ask, pending, terminal } = fixture();
+      ask("worker");
+      const request = pending.get("worker")!;
+      pending.set("worker", {
+        ...request,
+        responseMode: "sync",
+        steps: [{ ...request.steps[0], allowOther: true }],
+      });
+      try {
+        await app.ready;
+        await app.openSession("root");
+        app.start();
+        const render = () => app.interaction.current()?.render(100).join("\n");
+        expect(render()).toContain("Esc hide");
+        expect(render()).toContain("MiniMax Desktop");
+        expect(render()).not.toContain("Other…");
+        terminal.input?.("3");
+        expect(render()).toContain("1-2 select");
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("does not let a hidden root ask starve a later task when no ask event arrives", async () => {
+      const { app, ask, pending, runtime } = fixture();
+      ask("root", "bunny");
+      pending.set("root", { ...pending.get("root")!, responseMode: "sync" });
+      vi.useFakeTimers();
+      try {
+        await app.ready;
+        await app.openSession("root");
+        app.start();
+        await vi.advanceTimersByTimeAsync(100);
+        await app.submit("/ask-cancel");
+        expect(app.interaction.isActive()).toBe(false);
+        ask("worker");
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(app.interaction.current()?.render(100).join("\n")).toContain(
+          "Format for worker?",
+        );
+        expect(runtime.dismissQuestionnaire).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        await app.stop();
+      }
+    });
+
+    it("sends a Desktop choice once through its owner, never through legacy injection", async () => {
+      const { app, ask, runtime, pending, terminal } = fixture();
+      ask("worker");
+      const request = {
+        ...pending.get("worker")!,
+        responseMode: "sync" as const,
+      };
+      pending.set("worker", request);
+      const send = Promise.withResolvers<boolean>();
+      runtime.replyDesktopQuestionnaire = vi.fn(() => send.promise);
+      app.start();
+      try {
+        await app.ready;
+        await app.openSession("root");
+        terminal.input?.("2");
+        terminal.input?.("2");
+        await app.submit("/q1 1");
+        expect(
+          runtime.replyDesktopQuestionnaire,
+        ).toHaveBeenCalledExactlyOnceWith(request, [
+          {
+            stepId: "format",
+            selectedOptionIds: ["text"],
+            selectedOther: false,
+          },
+        ]);
+        expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+        send.resolve(true);
+        await vi.waitFor(() => expect(app.interaction.isActive()).toBe(false));
+        expect(app.transcript.get("question:ask-worker")?.status).toBe(
+          "resolved",
+        );
+      } finally {
+        send.resolve(true);
+        await app.stop();
+      }
+    });
+
+    it("hides a Desktop ask locally without cancelling it in the legacy service", async () => {
+      const { app, ask, runtime, pending } = fixture();
+      ask("worker");
+      pending.set("worker", {
+        ...pending.get("worker")!,
+        responseMode: "sync",
+      });
+      try {
+        await app.ready;
+        await app.openSession("root");
+        await app.submit("/ask-cancel");
+        expect(runtime.dismissQuestionnaire).not.toHaveBeenCalled();
+        expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+        expect(app.interaction.isActive()).toBe(false);
+        expect(app.transcript.get("question:ask-worker")?.detail).toContain(
+          "Desktop",
+        );
+      } finally {
+        await app.stop();
+      }
+    });
+
+    it("keeps an active Worker picker when another Worker asks and advances on the matching state", async () => {
+      const { app, ask, runtime, pending } = fixture();
+      ask("worker");
+      const ready = Promise.withResolvers<void>();
+      const opened = Promise.withResolvers<void>();
+      const close = Promise.withResolvers<void>();
+      vi.mocked(runtime.watchEvents).mockImplementation(
+        async function* watchEvents(signal) {
+          await ready.promise;
+          yield runtimeEvent({
+            type: "questionnaire.ask",
+            timestamp: Date.now(),
+            source: "runtime",
+            payload: {
+              sessionId: "nested",
+              agentName: "mavis",
+              request: pending.get("nested")!,
+            },
+          });
+          yield runtimeEvent({
+            type: "questionnaire.dismiss",
+            timestamp: Date.now(),
+            source: "runtime",
+            payload: { sessionId: "root", requestId: "ask-worker" },
+          });
+          opened.resolve();
+          await close.promise;
+          yield runtimeEvent({
+            type: "questionnaire.state",
+            timestamp: Date.now(),
+            source: "runtime",
+            payload: {
+              sessionId: "worker",
+              requestId: "ask-worker",
+              state: {
+                requestId: "ask-worker",
+                status: "answered",
+                responseMode: "sync",
+              },
+            },
+          });
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+        },
+      );
+      try {
+        await app.ready;
+        await app.openSession("root");
+        app.start();
+        await vi.waitFor(() =>
+          expect(app.state.snapshot().connection.phase).toBe("live"),
+        );
+        const original = app.interaction.current();
+        ask("nested");
+        ready.resolve();
+        await opened.promise;
+        expect(app.interaction.current() === original).toBe(true);
+        pending.delete("worker");
+        close.resolve();
+        await vi.waitFor(() =>
+          expect(app.interaction.current()?.render(100).join("\n")).toContain(
+            "Format for nested?",
+          ),
+        );
+        expect(runtime.replyQuestionnaire).not.toHaveBeenCalled();
+      } finally {
+        ready.resolve();
+        close.resolve();
+        await app.stop();
+      }
+    });
 
     it("opens a waiting task's picker on the main chat and sends a keyboard choice to its owner once", async () => {
       const { app, ask, runtime, terminal } = fixture();

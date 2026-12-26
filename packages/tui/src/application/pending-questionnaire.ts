@@ -2,6 +2,27 @@ import type { TuiInteractionPort, TuiQuestionnaireRequest } from '../runtime/por
 import { MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../product-context.js';
 import type { TuiStreamEvent } from '../runtime/stream-events.js';
 
+/** Only a single, unambiguous group of text choices can be sent via Desktop. */
+export function isDesktopRadioQuestion(request: TuiQuestionnaireRequest): boolean {
+  const step = request.steps[0];
+  const options = step?.options ?? [];
+  return (
+    request.schemaVersion === 2 &&
+    Boolean(request.id) &&
+    request.mode === 'questionnaire' &&
+    !request.modePayload &&
+    (request.responseMode === 'sync' || request.responseMode === 'async') &&
+    request.steps.length === 1 &&
+    Boolean(step?.id && step.question) &&
+    !step.image &&
+    (step.selectionMode === 'single' || step.selectionMode === 0) &&
+    options.length > 0 &&
+    options.every((option) => option.id && option.label.trim() && !option.image) &&
+    new Set(options.map((option) => option.label)).size === options.length &&
+    new Set(options.map((option) => option.id)).size === options.length
+  );
+}
+
 /** A fast reply can resolve the pending request before the stream has drained. */
 export function hasQuestionnaireToolResult(event: TuiStreamEvent, turnId: string): boolean {
   const ownerTurnId = event.type === 'message' ? event.message.turnId : event.turnId;

@@ -2,6 +2,15 @@ export const MINIMAX_CODE_DEFAULT_AGENT_NAME = 'mavis';
 /** Bunny 产品 Agent；交互式 TUI 通过 --bunny 或 MCODE_TUI_DEFAULT_AGENT=bunny 显式 opt-in。 */
 export const BUNNY_TUI_AGENT_NAME = 'bunny';
 
+/** Explicit opt-in for a second client attached to a live Desktop runtime. */
+export function isBunnyDesktopCompanion(agentName: string | undefined): boolean {
+  return (
+    agentName === BUNNY_TUI_AGENT_NAME &&
+    process.platform === 'darwin' &&
+    process.env.MCODE_BUNNY_DESKTOP_AX === '1'
+  );
+}
+
 export interface TuiProductContext {
   surface: 'cli' | 'tui' | 'headless';
   defaultAgentName: string;

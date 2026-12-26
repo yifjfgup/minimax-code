@@ -74,6 +74,7 @@ export interface TuiDelegationFlowOptions {
   readonly surfaceHost?: TuiSurfaceHost;
   readonly openSession?: (sessionId: string) => Promise<void>;
   readonly onAgentTeamChanged?: (snapshot: TuiAgentTeamSnapshot) => void;
+  readonly reconcileQuestions?: (sessionId: string) => Promise<void>;
   readonly onBackgroundTasksChanged?: (tasks: readonly TuiBackgroundTask[]) => void;
   /**
    * `[V]` machine status is shown: list sub-Agent Tasks and their Runtime notification facts so
@@ -277,7 +278,9 @@ export class TuiDelegationFlow {
     this.rootSessionId = rootSessionId;
     this.memberIds = new Set(snapshot.members.map((member) => member.sessionId));
     this.questionOwners = this.options.bunny
-      ? snapshot.members.filter((member) => member.waitingReason === 'questionnaire')
+      ? snapshot.members.filter(
+          (member) => member.waitingReason === 'questionnaire' || member.pendingAsyncQuestion,
+        )
       : [];
     const nowMs = Date.now();
     this.projection.replace(rootSessionId, snapshot.members, activeRuns, nowMs);
@@ -515,8 +518,8 @@ export class TuiDelegationFlow {
         // Waiting is only worth it for a question, and only for a Session that could
         // still join. The root's own decisions are never members, and a dropped approval
         // is still recoverable because `listPendingPermissions()` is re-read by scope on
-        // activation. A question has no such list or event replay. Recovery depends on
-        // a later delegation snapshot discovering the waiting Task.
+        // activation. A question may still need a later snapshot to discover
+        // its owner in the assignment graph.
         const adoptable =
           event.type === 'questionnaire.ask' &&
           event.sessionId !== current.sessionId &&
@@ -538,6 +541,7 @@ export class TuiDelegationFlow {
       return;
     }
     if (event.type === 'questionnaire.ask') {
+      if (event.request.responseMode === 'async') return;
       this.projection.markWaiting(event.sessionId, 'Waiting for answers', event.timestampMs);
       this.publishProjection();
       return;
@@ -770,6 +774,16 @@ export class TuiDelegationFlow {
     return true;
   }
 
+  private needsBackgroundPoll(): boolean {
+    return Boolean(
+      this.rootRunActive ||
+      hasPendingBackgroundTaskAttention(this.backgroundTasks) ||
+      this.backgroundTaskTerminalPollPending ||
+      this.backgroundTaskListBarrier !== undefined ||
+      (this.options.bunny && this.agentCounts().active > 0),
+    );
+  }
+
   private scheduleBackgroundTaskPoll(ownerSessionId: string): void {
     if (
       this.backgroundTaskPollTimer ||
@@ -777,44 +791,65 @@ export class TuiDelegationFlow {
       this.stopped ||
       !this.rootSessionId ||
       this.options.currentSession()?.sessionId !== ownerSessionId ||
-      (!this.rootRunActive &&
-        !hasPendingBackgroundTaskAttention(this.backgroundTasks) &&
-        !this.backgroundTaskTerminalPollPending &&
-        this.backgroundTaskListBarrier === undefined &&
-        (!this.options.bunny || this.agentCounts().active === 0)) ||
-      !this.options.runtime.listBackgroundTasks
+      (!(this.options.bunny && this.options.reconcileQuestions) &&
+        (!this.options.runtime.listBackgroundTasks || !this.needsBackgroundPoll()))
     ) {
       return;
     }
-    this.backgroundTaskPollTimer = setTimeout(() => {
-      this.backgroundTaskPollTimer = undefined;
-      void this.pollBackgroundTasks(ownerSessionId);
-    }, BACKGROUND_TASK_POLL_MS);
+    this.backgroundTaskPollTimer = setTimeout(
+      () => {
+        this.backgroundTaskPollTimer = undefined;
+        void this.pollBackgroundTasks(ownerSessionId);
+      },
+      this.needsBackgroundPoll() ? BACKGROUND_TASK_POLL_MS : MEMBER_SETTLE_POLL_MS,
+    );
     this.backgroundTaskPollTimer.unref?.();
   }
 
   private async pollBackgroundTasks(ownerSessionId: string): Promise<void> {
     const rootSessionId = this.rootSessionId;
-    if (!rootSessionId || this.backgroundTaskPollInFlight || this.stopped) return;
+    if (
+      !rootSessionId ||
+      this.backgroundTaskPollInFlight ||
+      this.stopped ||
+      this.options.currentSession()?.sessionId !== ownerSessionId
+    )
+      return;
+    const pollTasks = this.needsBackgroundPoll();
     this.backgroundTaskPollInFlight = true;
     this.backgroundTaskTerminalPollPending = false;
     try {
-      // A dispatched member can settle without a lifecycle event reaching us, and the
-      // root Turn is already over, so nothing else would re-read the snapshot.
+      // Desktop and this TUI share storage but have different process-local event buses.
+      // Even a completely idle root can acquire a new Task in the other process.
       if (
         this.options.bunny &&
-        this.agentCounts().active > 0 &&
+        (this.options.reconcileQuestions || this.agentCounts().active > 0) &&
         Date.now() - this.memberSettlePollAtMs >= MEMBER_SETTLE_POLL_MS
       ) {
         this.memberSettlePollAtMs = Date.now();
-        await this.refresh();
-        return;
+        // On an idle root avoid walking a long task history unless a decision exists.
+        const pending =
+          !this.rootRunActive && this.agentCounts().active === 0
+            ? await this.options.runtime
+                .listPendingQuestionnaireSessionIds?.()
+                .catch(() => undefined)
+            : undefined;
+        if (this.stopped || this.options.currentSession()?.sessionId !== ownerSessionId) return;
+        const refreshTeam = pending === undefined || pending.length > 0;
+        if (refreshTeam) await this.refresh();
+        if (this.stopped || this.options.currentSession()?.sessionId !== ownerSessionId) return;
+        await this.options.reconcileQuestions?.(ownerSessionId);
+        // A full refresh also read the task list. Otherwise, preserve the final
+        // list read after a root finishes even if no question is pending.
+        if (refreshTeam || !pollTasks) return;
       }
       const backgroundTasksChanged = await this.refreshBackgroundTasks(
         rootSessionId,
         ownerSessionId,
       );
       if (backgroundTasksChanged) this.publishProjection();
+    } catch (error) {
+      this.reportRefreshError(error);
     } finally {
       this.backgroundTaskPollInFlight = false;
       this.scheduleBackgroundTaskPoll(ownerSessionId);

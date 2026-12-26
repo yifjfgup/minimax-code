@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { CliService } from "@mavis/local-runtime-v2/cli-service";
 import { TuiRuntimeAdapter } from "../../src/runtime/adapter.js";
 import { LIGHTWEIGHT_SESSION_PURPOSE } from "@mavis/protocol/local";
 
@@ -298,6 +299,105 @@ describe("TuiRuntimeAdapter process-local facades", () => {
     expect(cliService.patchGoal).toHaveBeenCalledWith("session-1", {
       status: "paused",
       tokenBudget: null,
+    });
+  });
+
+  it.each(["mavis", "bunny"])(
+    "requires an explicit macOS Bunny opt-in for Desktop replies (%s)",
+    async (agent) => {
+      vi.stubEnv("MCODE_BUNNY_DESKTOP_AX", agent === "bunny" ? "0" : "1");
+      const legacy = vi.fn();
+      const getPending = vi.fn();
+      const adapter = new TuiRuntimeAdapter(
+        {
+          replyQuestionnaire: legacy,
+          getPendingQuestionnaire: getPending,
+        } as never,
+        { defaultAgentName: agent },
+      );
+      try {
+        await expect(
+          adapter.replyDesktopQuestionnaire(
+            {
+              id: "ask",
+              schemaVersion: 2,
+              mode: "questionnaire",
+              responseMode: "sync",
+              presentation: {
+                replaceComposer: true,
+                showProgress: true,
+                allowBackNavigation: true,
+              },
+              steps: [],
+            },
+            [],
+          ),
+        ).rejects.toThrow("MCODE_BUNNY_DESKTOP_AX");
+        expect(legacy).not.toHaveBeenCalled();
+        expect(getPending).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each(["sync", "async"] as const)(
+    "classifies a running Worker with a %s ask",
+    async (responseMode) => {
+      const service = {
+        getSession: async () => ({
+          session: {
+            sessionId: "worker",
+            agentName: "mavis",
+            status: { statusType: 1 },
+          },
+        }),
+        getActiveTurn: async () => ({ turnId: "turn", locallyOwned: false }),
+        listPendingPermissions: async () => ({ requests: [] }),
+        getPendingQuestionnaire: async () => ({
+          request: { id: "ask", responseMode },
+        }),
+      };
+      const adapter = new TuiRuntimeAdapter(service as never, {
+        defaultAgentName: "bunny",
+      });
+      expect((await adapter.getActiveRun("worker")).state).toBe(
+        responseMode === "sync" ? "decision-blocked" : "running",
+      );
+    },
+  );
+
+  it("preserves a Desktop wait and its original tool identity across both projections", async () => {
+    const requester = {
+      sessionId: "worker",
+      agentName: "mavis",
+      toolCallId: "call",
+      runId: "turn",
+    };
+    const service = new CliService({
+      application: {
+        questionnaires: {
+          getPending: async () => ({
+            id: "ask",
+            schemaVersion: 2,
+            mode: "questionnaire",
+            responseMode: "sync",
+            requester,
+            presentation: {},
+            steps: [],
+          }),
+        },
+      },
+    } as never);
+    const adapter = new TuiRuntimeAdapter(service, {
+      defaultAgentName: "bunny",
+    });
+    await expect(
+      adapter.getPendingQuestionnaire("mavis", "worker"),
+    ).resolves.toMatchObject({
+      id: "ask",
+      responseMode: "sync",
+      requester,
     });
   });
 

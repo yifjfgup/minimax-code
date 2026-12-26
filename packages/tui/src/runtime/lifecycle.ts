@@ -30,6 +30,7 @@ import {
 } from './embedded-host.js';
 import { createTuiRuntimeLogging, type TuiRuntimeLogging } from './logging.js';
 import { TuiRuntimeAdapter } from './adapter.js';
+import { isBunnyDesktopCompanion } from '../product-context.js';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import {
@@ -460,6 +461,8 @@ export async function createTuiRuntime(
     });
   const logging = (dependencies.createLogging ?? createTuiRuntimeLogging)(options.dataDir);
   let processPermissionMode = options.permissionMode;
+  // The live Desktop instance owns startup recovery, queue draining and profile cleanup.
+  const companion = options.surface === 'tui' && isBunnyDesktopCompanion(options.defaultAgentName);
   const hostOptions: EmbeddedRuntimeHostOptions = {
     dataDir: options.dataDir,
     defaultWorkspaceDir: options.workspaceDir,
@@ -477,7 +480,8 @@ export async function createTuiRuntime(
         ...(processPermissionMode ? { permissionMode: processPermissionMode } : {}),
         // Short-lived protocol and automation surfaces (ACP, exec, inspection) must not trigger
         // full-profile storage retention sweeps or SQLite page reclaim on cold start.
-        ...(options.surface === 'acp' ||
+        ...(companion ||
+        options.surface === 'acp' ||
         options.surface === 'headless' ||
         options.surface === 'inspection'
           ? { smartCleanup: { ...config.smartCleanup, enabled: false } }
@@ -564,7 +568,8 @@ export async function createTuiRuntime(
       permissionPrompt: options.surface !== 'headless',
       elicitation: options.surface !== 'headless',
     },
-    ...(options.surface === 'headless' ||
+    ...(companion ||
+    options.surface === 'headless' ||
     options.surface === 'acp' ||
     (dependencies.getDataEnvironment ?? resolveMcodeDataEnvironment)() === 'test'
       ? { startupExecutionPolicy: 'quarantined' as const }

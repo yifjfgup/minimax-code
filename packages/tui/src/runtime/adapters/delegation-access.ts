@@ -16,7 +16,7 @@ import { BUNNY_TUI_AGENT_NAME, MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../../pro
 import {
   collectTuiDelegatedSessions,
   isActiveTuiDelegatedAgent,
-  isIdleTuiDelegatedAgentStatus,
+  canAwaitTuiDecision,
   toTuiDelegatedAgent,
   type TuiDelegatedSessionMember,
   type TuiDispatchedTaskAssigners,
@@ -33,13 +33,15 @@ const MAX_STOP_PASSES = 3;
  */
 const MAX_DISPATCH_ROUNDS = 8;
 /**
- * How many idle members a single snapshot may probe for a pending decision. A blocked
+ * How many members a single snapshot may probe for a pending decision. A blocked
  * Session stays blocked until the user answers, so the probe is ordered by recency and
  * a long finished history cannot make the check unbounded.
  */
 const MAX_WAITING_PROBES = 64;
 
 export interface TuiDelegationAccessOptions {
+  /** Optional storage hint. Always scope to the selected task graph before loading a body. */
+  listPendingQuestionnaireSessionIds?(): Promise<readonly string[] | undefined>;
   /** Agent the TUI is currently driving; its Session tree is always read. */
   defaultAgentName: string;
   listSessionPage(input: ListTuiSessionPageInput): Promise<TuiSessionPage>;
@@ -52,7 +54,7 @@ export interface TuiDelegationAccessOptions {
   getPendingQuestionnaire?(
     agentName: string,
     sessionId: string,
-  ): Promise<{ readonly id: string } | undefined>;
+  ): Promise<{ readonly id: string; readonly responseMode?: 'sync' | 'async' } | undefined>;
   /** Every pending tool approval, so one call covers all members. */
   listPendingPermissions?(): Promise<readonly { readonly sessionId?: string }[]>;
   /** Reads tasks dispatched by coordinator Sessions from the Runtime task graph. */
@@ -60,6 +62,8 @@ export interface TuiDelegationAccessOptions {
     query: TuiDispatchedTaskQuery,
   ): Promise<readonly TuiDispatchedTaskSession[]>;
 }
+
+type MemberDecision = TuiDelegatedWaitingReason | 'async-questionnaire';
 
 export interface TuiDelegationSnapshotOptions {
   readonly probeWaiting?: boolean;
@@ -74,15 +78,17 @@ export class TuiDelegationAccess {
   ): Promise<TuiDelegationSnapshot> {
     const { sessions, assigners } = await this.listAllSessions(rootSessionId);
     const collected = collectTuiDelegatedSessions(sessions, rootSessionId, assigners);
-    // Only Bunny's dispatched tasks end their Turn while blocked on the user, so only Bunny
-    // pays for probing each idle member; other Agents keep the snapshot as Runtime reports it.
+    // Only Bunny projects decisions from dispatched Tasks onto the coordinator.
     const waitingReasons =
       options.probeWaiting === false || this.options.defaultAgentName !== BUNNY_TUI_AGENT_NAME
-        ? new Map<string, TuiDelegatedWaitingReason>()
+        ? new Map<string, MemberDecision>()
         : await this.resolveWaitingReasons(collected);
-    const members = collected.map((member) =>
-      toTuiDelegatedAgent(member, waitingReasons.get(member.session.sessionId)),
-    );
+    const members = collected.map((member) => {
+      const decision = waitingReasons.get(member.session.sessionId);
+      return decision === 'async-questionnaire'
+        ? { ...toTuiDelegatedAgent(member), pendingAsyncQuestion: true }
+        : toTuiDelegatedAgent(member, decision);
+    });
     return { schemaVersion: 1, rootSessionId, members };
   }
 
@@ -263,16 +269,13 @@ export class TuiDelegationAccess {
   /**
    * Which members are blocked on the user right now.
    *
-   * `ask_user` and a tool approval both end the Turn, so the Runtime reports the Session
-   * as `idle` and the derived status reads as settled. Only a pending decision record
-   * still distinguishes waiting-for-you from finished, which is why an idle member is
-   * probed here rather than trusted. Running members are left alone: their active run
-   * already reports `decision-blocked` through the normal path.
+   * A sync ask holds the Worker's Turn open. The active-run status alone cannot
+   * distinguish an approval from a question or tell the picker where to route it.
    */
   private async resolveWaitingReasons(
     members: readonly TuiDelegatedSessionMember[],
-  ): Promise<Map<string, TuiDelegatedWaitingReason>> {
-    const reasons = new Map<string, TuiDelegatedWaitingReason>();
+  ): Promise<Map<string, MemberDecision>> {
+    const reasons = new Map<string, MemberDecision>();
     const probe = this.options.getPendingQuestionnaire;
     const listPermissions = this.options.listPendingPermissions;
     if (!probe && !listPermissions) return reasons;
@@ -285,20 +288,37 @@ export class TuiDelegationAccess {
     }
     if (!probe) return reasons;
 
+    const ids = await this.options.listPendingQuestionnaireSessionIds?.().catch(() => undefined);
+    const pending = ids && new Set(ids);
+    if (pending?.size === 0) return reasons;
     const candidates = members
       .filter(
-        (member) =>
-          !member.session.assignmentCompletionState &&
-          isIdleTuiDelegatedAgentStatus(toTuiDelegatedAgent(member).status),
+        ({ session }) =>
+          (!pending || pending.has(session.sessionId)) &&
+          !reasons.has(session.sessionId) &&
+          !session.assignmentCompletionState,
       )
-      .sort((left, right) => updatedAtMs(right.session) - updatedAtMs(left.session))
-      .slice(0, MAX_WAITING_PROBES);
+      .map((member) => ({ session: member.session, status: toTuiDelegatedAgent(member).status }))
+      .filter(({ status }) => canAwaitTuiDecision(status));
+    if (!pending) {
+      candidates.sort(
+        (left, right) =>
+          Number(right.status === 'running') - Number(left.status === 'running') ||
+          updatedAtMs(right.session) - updatedAtMs(left.session),
+      );
+      candidates.splice(MAX_WAITING_PROBES);
+    }
     await Promise.all(
-      candidates.map(async ({ session }) => {
-        if (reasons.has(session.sessionId)) return;
+      candidates.map(async ({ session, status }) => {
         const agentName = session.agentName ?? this.options.defaultAgentName;
         const request = await probe(agentName, session.sessionId).catch(() => undefined);
-        if (request) reasons.set(session.sessionId, 'questionnaire');
+        if (!request) return;
+        reasons.set(
+          session.sessionId,
+          status === 'running' && request.responseMode === 'async'
+            ? 'async-questionnaire'
+            : 'questionnaire',
+        );
       }),
     );
     return reasons;

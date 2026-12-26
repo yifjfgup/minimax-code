@@ -216,7 +216,8 @@ export async function launchTui(
     'tui',
     options.bunny ? { defaultAgentName: BUNNY_TUI_AGENT_NAME } : {},
   );
-  validateBunnyStartup(options);
+  const bunny = defaultAgentName === BUNNY_TUI_AGENT_NAME;
+  validateBunnyStartup({ ...options, bunny });
   if (options.model !== undefined) parseHeadlessModelOverride(options.model.trim());
   if (options.model !== undefined && options.showSessionPicker) {
     throw new Error(
@@ -634,7 +635,7 @@ export async function launchTui(
       initialStateReady = await prepareInitialTuiState(
         app,
         observability,
-        options,
+        { ...options, bunny },
         runtime.adapter,
       );
       startupStatus.stop();
@@ -1066,11 +1067,17 @@ async function prepareInitialTuiState(
   options: LaunchTuiOptions,
   runtime: TuiRuntime,
 ): Promise<boolean> {
-  const sessionId = options.sessionId?.trim();
-  if (sessionId) {
+  const sessionId = options.sessionId?.trim() || undefined;
+  if (sessionId || (options.bunny && !options.continueLatestSession)) {
     try {
       if (!app.openSession) throw new Error('TUI Session open is unavailable.');
-      await app.openSession(sessionId);
+      // Bunny's createSession resolves the shared root. Attach before the first input:
+      // a Worker may already be waiting for a decision in another client.
+      const target =
+        sessionId ??
+        (await runtime.createSession({ workspaceDir: options.workspaceDir ?? process.cwd() }))
+          .sessionId;
+      await app.openSession(target);
     } catch (error) {
       observability.recordStartup({
         phase: 'tui.initial-session-open',

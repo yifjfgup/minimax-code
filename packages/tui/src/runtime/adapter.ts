@@ -219,6 +219,7 @@ export class TuiRuntimeAdapter implements TuiRuntime {
     this.delegationAccess = new TuiDelegationAccess({
       defaultAgentName,
       listSessionPage: (input) => this.sessionAccess.listSessionPage(input),
+      listPendingQuestionnaireSessionIds: () => this.listPendingQuestionnaireSessionIds(),
       getPendingQuestionnaire: (agentName, sessionId) =>
         this.interactionAccess.getPendingQuestionnaire(agentName, sessionId),
       listPendingPermissions: () => this.interactionAccess.listPendingPermissions(),
@@ -851,6 +852,13 @@ export class TuiRuntimeAdapter implements TuiRuntime {
   getPlanModeCapabilities(): Promise<{ readonly entryEnabled: boolean }> {
     return this.interactionAccess.getPlanModeCapabilities();
   }
+  replyDesktopQuestionnaire(
+    request: TuiQuestionnaireRequest,
+    answers: TuiQuestionnaireReplyAnswer[],
+  ): Promise<boolean> {
+    return this.interactionAccess.replyDesktopQuestionnaire(this.defaultAgentName, request, answers);
+  }
+
   replyQuestionnaire(
     agentName: string,
     requestId: string,
@@ -901,6 +909,10 @@ export class TuiRuntimeAdapter implements TuiRuntime {
       signal,
     );
   }
+  async listPendingQuestionnaireSessionIds(): Promise<readonly string[] | undefined> {
+    return this.cliService.listPendingQuestionnaireSessionIds?.();
+  }
+
   getDelegationSnapshot(rootSessionId: string): Promise<TuiDelegationSnapshot> {
     return this.delegationAccess.getSnapshot(rootSessionId);
   }

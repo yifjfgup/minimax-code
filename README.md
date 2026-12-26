@@ -288,6 +288,16 @@ Version `0.8.5` open-sources **Bunny**, MiniMax Code's long-horizon coordinator 
 MCODE_TUI_DEFAULT_AGENT=bunny pnpm mcode
 ```
 
+Bunny opens the shared main session on startup. Pending Worker questions appear there one at a time. Use the number keys or the arrow keys and Enter. The TUI checks for changes from other clients every few seconds.
+
+To answer an ordinary single-question, single-choice Desktop form on macOS, keep its card open in MiniMax Desktop and run the local build against the same profile.
+
+```bash
+MCODE_TUI_DEFAULT_AGENT=bunny MCODE_BUNNY_DESKTOP_AX=1 node dist/cli.js
+```
+
+This optional mode uses macOS Accessibility only after you choose an option. It checks the owning tool call, question ID, step and all labels before pressing the matching radio button, then reads back the saved answer. Desktop retains control of startup recovery and cleanup. If Accessibility is unavailable or the card cannot be verified, answer in Desktop. Custom text, images, multiple selections and multi-step Desktop forms also require Desktop. Hiding the question locally leaves it open there. This mode cannot approve permissions, confirm plans or operate rich widgets.
+
 ## Architecture and source build
 
 `TUI / exec / ACP → CliService → Local Applications → Session / Turn / Bunny / Agent Services → Pi / Model Providers / Sandboxed Tools`

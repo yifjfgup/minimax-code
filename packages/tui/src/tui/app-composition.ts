@@ -567,6 +567,7 @@ export function createTuiApplicationSessionFeatures(options: {
   readonly append: (content: string, kind?: LocalTranscriptCellKind) => void;
   readonly setEditTranscriptBoundary: (sourceMessageId: string | undefined) => void;
   readonly onAgentTeamChanged: (snapshot: TuiAgentTeamSnapshot) => void;
+  readonly reconcileQuestions: (sessionId: string) => Promise<void>;
   readonly onBackgroundTasksChanged: (tasks: readonly TuiBackgroundTask[]) => void;
   /** `[V]` machine status is enabled (`tui.statusLine: [build-mode]`). */
   readonly machineStatus: boolean;
@@ -604,6 +605,7 @@ export function createTuiApplicationSessionFeatures(options: {
     surfaceHost: options.surfaceHost,
     openSession: activateSessionById,
     onAgentTeamChanged: options.onAgentTeamChanged,
+    reconcileQuestions: options.reconcileQuestions,
     onBackgroundTasksChanged: options.onBackgroundTasksChanged,
     machineStatus: options.machineStatus,
     bunny: options.bunny,

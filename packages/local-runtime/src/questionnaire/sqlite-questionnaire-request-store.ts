@@ -8,6 +8,7 @@ import {
 } from '../persistence/db.js';
 import {
   isOwnedActionRequestJson,
+  legacyQuestionnairePredicate,
   parseQuestionnaireOriginChannelContext,
 } from './sqlite-row-codec.js';
 import { SqliteQuestionnaireRequestQueries } from './sqlite-questionnaire-request-queries.js';
@@ -48,6 +49,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
             WHERE session_id = ?
               AND status = 'pending'
               AND created_at >= ?
+              AND ${legacyQuestionnairePredicate(db)}
             ORDER BY created_at ASC, request_id ASC
           `,
           )
@@ -144,6 +146,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
         if (!activeGoal) return { inserted: false, supersededRequestIds: [] };
 
         this.writeRecord(db, record);
+        const legacy = legacyQuestionnairePredicate(db);
         const rows = db
           .prepare(
             `
@@ -152,6 +155,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
             WHERE session_id = ?
               AND status = 'pending'
               AND request_id != ?
+              AND ${legacy}
           `,
           )
           .all(record.sessionId, record.requestId) as Array<{ request_id?: string }>;
@@ -162,6 +166,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
           WHERE session_id = ?
             AND status = 'pending'
             AND request_id != ?
+            AND ${legacy}
         `,
         ).run(record.sessionId, record.requestId);
         return {
@@ -211,7 +216,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
             UPDATE questionnaire_requests
             SET status = 'answered',
                 answered_at = ?
-            WHERE request_id = ?
+            WHERE request_id = ? AND status = 'pending'
           `,
           )
           .run(answeredAt, requestId) as { changes?: number };
@@ -219,7 +224,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
       });
     }
     return this.settleReply(requestId, answeredAt, replyPayload, {
-      requirePending: false,
+      requirePending: true,
     });
   }
 
@@ -274,6 +279,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
               FROM questionnaire_requests latest
               WHERE latest.session_id = ?
                 AND latest.status = 'pending'
+                AND ${legacyQuestionnairePredicate(db)}
               ORDER BY latest.created_at DESC, latest.rowid DESC
               LIMIT 1
             )
@@ -367,6 +373,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
   async supersedePendingBySession(sessionId: string, keepRequestId: string): Promise<string[]> {
     return this.withDb((db) =>
       runInImmediateTransaction(db, () => {
+        const legacy = legacyQuestionnairePredicate(db);
         const rows = db
           .prepare(
             `
@@ -375,6 +382,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
             WHERE session_id = ?
               AND status = 'pending'
               AND request_id != ?
+              AND ${legacy}
           `,
           )
           .all(sessionId, keepRequestId) as Array<{ request_id?: string }>;
@@ -386,6 +394,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
           WHERE session_id = ?
             AND status = 'pending'
             AND request_id != ?
+            AND ${legacy}
         `,
         ).run(sessionId, keepRequestId);
         return rows.flatMap((row) => (row.request_id ? [row.request_id] : []));
@@ -402,6 +411,7 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
           SET status = 'expired'
           WHERE status = 'pending'
             AND created_at < ?
+            AND ${legacyQuestionnairePredicate(db)}
             AND CASE
               WHEN json_valid(request_json)
                 THEN COALESCE(json_extract(request_json, '$.purpose'), '') != 'goal'
@@ -412,6 +422,10 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
         .run(cutoff) as { changes?: number };
       return Number(result.changes ?? 0);
     });
+  }
+
+  async listPendingSessionIds(createdAtCutoff: number): Promise<readonly string[]> {
+    return this.queries.listPendingSessionIds(createdAtCutoff);
   }
 
   async findAllPendingForRecovery(): Promise<QuestionnaireRequestRecord[]> {
@@ -429,8 +443,9 @@ export class SqliteQuestionnaireRequestStore implements QuestionnaireRequestStor
   async findLatestPendingBySession(
     sessionId: string,
     createdAtCutoff = Number.MIN_SAFE_INTEGER,
+    options?: { readonly legacyOnly?: boolean },
   ): Promise<QuestionnaireRequestRecord | null> {
-    return this.queries.findLatestPendingBySession(sessionId, createdAtCutoff);
+    return this.queries.findLatestPendingBySession(sessionId, createdAtCutoff, options);
   }
 
   async findLatestBySession(sessionId: string): Promise<QuestionnaireRequestRecord | null> {

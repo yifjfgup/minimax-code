@@ -1,3 +1,4 @@
+import { isDesktopRadioQuestion } from '../../../application/pending-questionnaire.js';
 import { Text, matchesKey } from '../../engine/public.js';
 import type { Component, Focusable } from '../../rendering/component.js';
 import {
@@ -15,6 +16,8 @@ import { tuiChalk as chalk, tuiColors as colors } from '../../theme/runtime.js';
 import { questionnaireFrameContentWidth, renderQuestionnaireFrame } from './decision-frame.js';
 
 export interface TuiQuestionnairePickerOptions {
+  /** A delegated question may share its wording with several other Tasks. */
+  ownerLabel?: string;
   /** Called immediately after the final answer is recorded. */
   onSubmit?: () => void;
   onDismiss?: () => void;
@@ -42,6 +45,8 @@ export class TuiQuestionnairePicker implements Component, Focusable {
   private dismissing = false;
   private submitting = false;
   private viewportOptionRows: number | undefined;
+  private readonly ownerLabel?: string;
+  private readonly desktopOnly: boolean;
   private readonly onSubmit?: () => void;
   private readonly onDismiss?: () => void;
   private readonly requestRender?: (force?: boolean) => void;
@@ -63,6 +68,10 @@ export class TuiQuestionnairePicker implements Component, Focusable {
     private readonly onCancel: () => void,
     options: TuiQuestionnairePickerOptions = {},
   ) {
+    this.ownerLabel = options.ownerLabel;
+    this.desktopOnly = Boolean(
+      state.request.responseMode && !isDesktopRadioQuestion(state.request),
+    );
     this.onSubmit = options.onSubmit;
     this.onDismiss = options.onDismiss;
     this.requestRender = options.requestRender;
@@ -108,7 +117,7 @@ export class TuiQuestionnairePicker implements Component, Focusable {
       }
       return;
     }
-    if (!this.step) {
+    if (!this.step || this.desktopOnly) {
       if (matchesKey(data, 'escape')) this.requestDismissConfirmation();
       return;
     }
@@ -274,19 +283,46 @@ export class TuiQuestionnairePicker implements Component, Focusable {
     if (this.confirmDismiss) {
       return renderQuestionnaireFrame(
         {
-          title: 'Cancel this question?',
+          title: this.state.request.responseMode
+            ? 'Hide this question here?'
+            : 'Cancel this question?',
           body: [
             fitLine(
               chalk.hex(colors.muted)(
-                'The pending request and its unsent answers will be discarded.',
+                this.state.request.responseMode
+                  ? 'The question will remain open in MiniMax Desktop.'
+                  : 'The pending request and its unsent answers will be discarded.',
               ),
               contentWidth,
             ),
           ],
-          footer: fitLine('Enter cancel question · Esc keep answering', contentWidth),
+          footer: fitLine(
+            this.state.request.responseMode
+              ? 'Enter hide · Esc keep answering'
+              : 'Enter cancel question · Esc keep answering',
+            contentWidth,
+          ),
         },
         safeWidth,
         'warning',
+      );
+    }
+    if (this.desktopOnly) {
+      const question = this.step?.question;
+      return renderQuestionnaireFrame(
+        {
+          title: 'Ask',
+          body: [
+            ...(this.ownerLabel
+              ? [fitLine(sanitizeTerminalText(this.ownerLabel), contentWidth)]
+              : []),
+            ...(question ? [fitLine(sanitizeTerminalText(question), contentWidth)] : []),
+            fitLine('Complete this form in MiniMax Desktop.', contentWidth),
+          ],
+          footer: 'Esc hide',
+        },
+        safeWidth,
+        'signal',
       );
     }
     if (!this.step) {
@@ -309,6 +345,19 @@ export class TuiQuestionnairePicker implements Component, Focusable {
     const autoReplyRemainingSeconds = this.goalAutoReplyRemainingSeconds();
     const showHeading = Boolean(heading) && progress.length === 0;
     const lines = [
+      ...(this.ownerLabel
+        ? [fitLine(chalk.hex(colors.muted)(sanitizeTerminalText(this.ownerLabel)), contentWidth)]
+        : []),
+      ...(this.state.request.responseMode
+        ? [
+            fitLine(
+              chalk.hex(colors.muted)(
+                'Keep the question open in MiniMax Desktop. Enter custom text there.',
+              ),
+              contentWidth,
+            ),
+          ]
+        : []),
       ...(showHeading && heading
         ? new Text(chalk.hex(colors.muted)(sanitizeTerminalText(heading)), 0, 0).render(
             contentWidth,
@@ -378,6 +427,7 @@ export class TuiQuestionnairePicker implements Component, Focusable {
                 isLastUnansweredQuestion(this.state, this.step.id) ? 'send' : 'next'
               }`,
               allowsBackNavigation(this.state),
+              Boolean(this.state.request.responseMode),
             ),
             contentWidth,
           ),
@@ -545,7 +595,12 @@ export class TuiQuestionnairePicker implements Component, Focusable {
   }
 
   private get step(): ActiveTuiQuestionnaire['request']['steps'][number] | undefined {
-    return this.state.request.steps[this.stepIndex];
+    const step = this.state.request.steps[this.stepIndex];
+    // Do not offer a text field the Desktop bridge cannot submit. Keep the
+    // original request unchanged for the owner and option checks.
+    return step?.allowOther && this.state.request.responseMode
+      ? { ...step, allowOther: false }
+      : step;
   }
 
   private optionLabel(
@@ -885,12 +940,18 @@ function allowsBackNavigation(state: ActiveTuiQuestionnaire): boolean {
   );
 }
 
-function buildQuestionnaireFooter(width: number, primary: string, canGoBack: boolean): string {
+function buildQuestionnaireFooter(
+  width: number,
+  primary: string,
+  canGoBack: boolean,
+  desktop = false,
+): string {
+  const cancel = desktop ? 'Esc hide' : 'Esc cancel';
   const primaryAction = /Enter (?:send|next)/u.exec(primary)?.[0] ?? 'Enter';
-  const full = `${primary}${canGoBack ? ' · Tab/←/→ questions' : ''} · Esc cancel`;
-  const compact = `${primary} · Esc cancel`;
-  const narrow = `${primaryAction} · Esc cancel`;
-  const narrower = 'Enter · Esc cancel';
+  const full = `${primary}${canGoBack ? ' · Tab/←/→ questions' : ''} · ${cancel}`;
+  const compact = `${primary} · ${cancel}`;
+  const narrow = `${primaryAction} · ${cancel}`;
+  const narrower = `Enter · ${cancel}`;
   const tiny = 'Enter · Esc';
   return (
     [full, compact, narrow, narrower, tiny].find((candidate) => visibleWidth(candidate) <= width) ??

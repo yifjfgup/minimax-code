@@ -116,14 +116,13 @@ export function toTuiDelegatedAgent(
     ? normalizeAssignmentAgentStatus(session)
     : normalizeDelegatedAgentStatus(session.status);
   const waiting =
-    waitingReason && !session.assignmentCompletionState && isIdleTuiDelegatedAgentStatus(status);
+    waitingReason && !session.assignmentCompletionState && canAwaitTuiDecision(status);
   return {
     sessionId: session.sessionId,
     parentSessionId,
     ...(session.agentName ? { agentName: session.agentName } : {}),
     ...(session.title ? { task: session.title } : {}),
-    // A blocked Session is idle at the Runtime, so an observed decision outranks the
-    // status derived from it. A failed or stopped Session keeps its outcome.
+    // A synchronous ask can still own a running Turn. A terminal Assignment always wins.
     status: waiting ? 'waiting' : status,
     ...(waiting ? { waitingReason } : {}),
     ...timestamp('createdAtMs', session.createdAt),
@@ -132,14 +131,9 @@ export function toTuiDelegatedAgent(
   };
 }
 
-/**
- * Whether a derived status is one an idle Session produces, and therefore one that
- * a pending user decision may still overturn. `queued` is what a dispatched task
- * reports before its first round and after its last; `completed` is what a settled
- * sub-Agent Task reports.
- */
-export function isIdleTuiDelegatedAgentStatus(status: TuiDelegatedAgentStatus): boolean {
-  return status === 'queued' || status === 'completed' || status === 'unknown';
+/** Legacy asks park an idle Session; synchronous asks wait inside a running Turn. */
+export function canAwaitTuiDecision(status: TuiDelegatedAgentStatus): boolean {
+  return status !== 'failed' && status !== 'stopped';
 }
 
 /**

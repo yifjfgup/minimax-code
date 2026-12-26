@@ -19,7 +19,7 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
    */
   async autoReply(requestId: string): Promise<'done' | 'retry'> {
     const record = await this.deps.store.get(requestId);
-    if (!record || record.request.purpose !== 'goal') return 'done';
+    if (!record || record.request.responseMode || record.request.purpose !== 'goal') return 'done';
     if (!this.canStartAutoReply(record.sessionId)) return 'done';
     if (!record.request.goalId || !this.deps.resolveGoal) {
       await this.supersedeStaleGoalRequest(record);
@@ -73,7 +73,11 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
       }
     }
     if (record.status !== 'pending') return 'done';
-    const latestPending = await this.deps.store.findLatestPendingBySession(record.sessionId);
+    const latestPending = await this.deps.store.findLatestPendingBySession(
+      record.sessionId,
+      undefined,
+      { legacyOnly: true },
+    );
     if (latestPending?.requestId !== record.requestId) return 'done';
     if (record.request.expiresAt === undefined) return 'done';
     if (record.request.expiresAt > this.deps.nowMs()) {
@@ -153,6 +157,7 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
     }
     const record = await this.deps.store.findLatestBySession(sessionId);
     if (!record) return false;
+    if (record.request.responseMode) return false;
     if (record.status === 'answered') {
       if (
         record.request.purpose !== 'goal' ||
@@ -193,6 +198,7 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
     const record = await this.deps.store.findLatestBySession(sessionId);
     if (
       !record ||
+      record.request.responseMode ||
       record.request.purpose !== 'goal' ||
       record.request.goalId !== goalId ||
       record.injectedAt !== undefined
@@ -211,7 +217,7 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
     void options;
     const now = this.deps.nowMs();
     for (const record of await this.deps.store.findAllPendingForRecovery()) {
-      if (record.request.purpose !== 'goal') continue;
+      if (record.request.responseMode || record.request.purpose !== 'goal') continue;
       if (!record.request.goalId || !this.deps.resolveGoal) {
         await this.supersedeStaleGoalRequest(record);
         continue;
@@ -237,7 +243,8 @@ export abstract class GoalQuestionnaireService extends QuestionnaireServiceSuppo
     }
     let reinjected = 0;
     for (const record of await this.deps.store.findAnsweredPendingInject()) {
-      if (!record.replyPayload || record.request.purpose !== 'goal') continue;
+      if (record.request.responseMode || !record.replyPayload || record.request.purpose !== 'goal')
+        continue;
       const result = await this.autoReply(record.requestId);
       if (result === 'retry') {
         this.deps.autoReplyScheduler?.scheduleRetry(record.requestId, record.sessionId);

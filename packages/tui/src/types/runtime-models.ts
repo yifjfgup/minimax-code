@@ -69,6 +69,7 @@ export interface TuiQuestionnaireStep {
 export interface TuiQuestionnaireRequest {
   schemaVersion: number;
   id: string;
+  responseMode?: 'sync' | 'async';
   title?: string;
   tool?: { messageId: string; callId: string };
   requester?: {

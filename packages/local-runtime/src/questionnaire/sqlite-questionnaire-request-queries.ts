@@ -1,6 +1,7 @@
 import { type DataDirInput, type DatabaseLike, withLocalRuntimeDb } from '../persistence/db.js';
 import {
   isOwnedActionRequest,
+  legacyQuestionnairePredicate,
   QUALIFIED_QUESTIONNAIRE_ROW_SELECT,
   QUESTIONNAIRE_ROW_SELECT,
   type QuestionnaireRequestRow,
@@ -37,6 +38,20 @@ export class SqliteQuestionnaireRequestQueries {
           .all() as QuestionnaireRequestRow[]
       ).map(toCompatibleQuestionnaireRequestRecord),
     );
+  }
+
+  async listPendingSessionIds(createdAtCutoff: number): Promise<readonly string[]> {
+    return this.withDb((db) => {
+      const rows = db
+        .prepare(
+          `
+        SELECT DISTINCT session_id FROM questionnaire_requests
+        WHERE status = 'pending' AND dismissed_at IS NULL AND created_at >= ?
+      `,
+        )
+        .all(createdAtCutoff) as { session_id: string }[];
+      return rows.map((row) => row.session_id);
+    });
   }
 
   async findAllPendingForRecovery(): Promise<QuestionnaireRequestRecord[]> {
@@ -105,6 +120,7 @@ export class SqliteQuestionnaireRequestQueries {
   async findLatestPendingBySession(
     sessionId: string,
     createdAtCutoff = Number.MIN_SAFE_INTEGER,
+    options?: { readonly legacyOnly?: boolean },
   ): Promise<QuestionnaireRequestRecord | null> {
     return this.withDb((db) => {
       const row = db
@@ -114,7 +130,12 @@ export class SqliteQuestionnaireRequestQueries {
           FROM questionnaire_requests
           WHERE session_id = ?
             AND status = 'pending'
+            AND dismissed_at IS NULL
             AND created_at >= ?
+            AND CASE WHEN json_valid(request_json)
+              THEN json_extract(request_json, '$.mode') IS NOT 'plugin-preparation'
+              ELSE 1 END
+            ${options?.legacyOnly ? 'AND ' + legacyQuestionnairePredicate(db) : ''}
           ORDER BY created_at DESC, rowid DESC
           LIMIT 1
         `,
@@ -132,6 +153,7 @@ export class SqliteQuestionnaireRequestQueries {
           SELECT ${QUESTIONNAIRE_ROW_SELECT}
           FROM questionnaire_requests
           WHERE session_id = ?
+            AND ${legacyQuestionnairePredicate(db)}
           ORDER BY created_at DESC, rowid DESC
           LIMIT 1
         `,
@@ -178,6 +200,7 @@ export class SqliteQuestionnaireRequestQueries {
             SELECT 1 AS present
             FROM questionnaire_requests
             WHERE session_id = ?
+              AND ${legacyQuestionnairePredicate(db)}
               AND (
                 status = 'pending'
                 OR (status = 'answered' AND injected_at IS NULL)

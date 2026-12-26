@@ -60,6 +60,18 @@ export type {
   ReplyQuestionnaireResult,
 } from './contracts.js';
 
+// The Desktop runtime owns v2 waits and delivery. Injecting a legacy message here
+// would mark the shared row answered without waking the original tool call.
+function requireLegacyQuestionnaire(record: QuestionnaireRequestRecord): void {
+  if (record.request.responseMode !== undefined) {
+    throw new LocalQuestionnaireError(
+      409,
+      'QUESTIONNAIRE_OWNER_REQUIRED',
+      'This question needs a reply in the Desktop runtime that opened it.',
+    );
+  }
+}
+
 export class LocalQuestionnaireService extends GoalQuestionnaireService {
   private readonly genericReplyLifecycle: QuestionnaireGenericReplyLifecycle;
   private readonly ownedActionLifecycle: QuestionnaireOwnedActionLifecycle;
@@ -90,6 +102,9 @@ export class LocalQuestionnaireService extends GoalQuestionnaireService {
 
   async reply(input: ReplyQuestionnaireInput): Promise<ReplyQuestionnaireResult> {
     const candidate = await this.deps.store.get(input.requestId);
+    if (candidate && isQuestionnaireAgentAllowed(candidate, input.agentName)) {
+      requireLegacyQuestionnaire(candidate);
+    }
     if (candidate?.request.purpose === 'goal') return this.replyGoal(input);
     return this.genericReplyLifecycle.reply(input);
   }
@@ -299,6 +314,10 @@ export class LocalQuestionnaireService extends GoalQuestionnaireService {
     }
   }
 
+  async listPendingSessionIds(): Promise<readonly string[] | undefined> {
+    return this.deps.store.listPendingSessionIds?.(this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);
+  }
+
   async getPending(input: {
     agentName: string;
     sessionId: string;
@@ -465,6 +484,7 @@ export class LocalQuestionnaireService extends GoalQuestionnaireService {
         'Questionnaire request is not visible to this agent',
       );
     }
+    requireLegacyQuestionnaire(record);
     if (
       record.status === 'pending' &&
       record.createdAt < this.deps.nowMs() - QUESTIONNAIRE_TTL_MS

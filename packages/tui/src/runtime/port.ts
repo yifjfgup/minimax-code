@@ -503,6 +503,11 @@ export interface TuiInteractionPort {
     signal?: AbortSignal,
   ): Promise<TuiQuestionnaireRequest | undefined>;
   getPlanModeCapabilities(): Promise<{ readonly entryEnabled: boolean }>;
+  /** Deliver v2 choices in their owning process. Never fall back to legacy injection. */
+  replyDesktopQuestionnaire?(
+    request: TuiQuestionnaireRequest,
+    answers: TuiQuestionnaireReplyAnswer[],
+  ): Promise<boolean>;
   replyQuestionnaire(
     agentName: string,
     requestId: string,
@@ -682,9 +687,8 @@ export type TuiDelegatedAgentStatus =
   | 'unknown';
 
 /**
- * Which user decision a delegated Session is blocked on. A Session waiting for one
- * is idle at the Runtime - `ask_user` and a tool approval both end the Turn - so the
- * Session status alone cannot tell a blocked Session apart from a finished one.
+ * Legacy questions park a Session while a synchronous tool keeps its Turn open.
+ * The Session status alone cannot identify which decision blocks it.
  */
 export type TuiDelegatedWaitingReason = 'questionnaire' | 'permission';
 
@@ -695,6 +699,8 @@ export interface TuiDelegatedAgent {
   task?: string;
   status: TuiDelegatedAgentStatus;
   waitingReason?: TuiDelegatedWaitingReason;
+  /** An async question can be answered while this Worker keeps running. */
+  pendingAsyncQuestion?: boolean;
   createdAtMs?: number;
   updatedAtMs?: number;
   errorMessage?: string;
@@ -726,6 +732,8 @@ export interface TuiDelegationStopOptions {
 }
 
 export interface TuiDelegationPort {
+  /** Optional storage hint. Always scope to the selected task graph before loading a body. */
+  listPendingQuestionnaireSessionIds?(): Promise<readonly string[] | undefined>;
   getDelegationSnapshot(rootSessionId: string): Promise<TuiDelegationSnapshot>;
   stopDelegation(
     rootSessionId: string,

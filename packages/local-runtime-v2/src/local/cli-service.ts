@@ -424,6 +424,14 @@ export class CliService {
     return this.options.conversation.requestCompaction(ctx, req);
   }
 
+  async listPendingQuestionnaireSessionIds(): Promise<readonly string[] | undefined> {
+    return this.requireQuestionnaires().listPendingSessionIds?.();
+  }
+
+  async getQuestionnaireReceipt(agentName: string, requestId: string) {
+    return this.requireQuestionnaires().getReceipt?.({ agentName, requestId });
+  }
+
   async getPendingQuestionnaire(
     req: GetPendingQuestionnaireReq,
     ctx: ProcessLocalContext = {},
@@ -1145,6 +1153,7 @@ function toQuestionnaireRequestView(
   return {
     schemaVersion: request.schemaVersion,
     id: request.id,
+    ...(request.responseMode ? { responseMode: request.responseMode } : {}),
     ...(request.title ? { title: request.title } : {}),
     ...(request.tool
       ? {

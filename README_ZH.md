@@ -288,6 +288,16 @@ cd ../my-pocket-pet && node serve.mjs
 MCODE_TUI_DEFAULT_AGENT=bunny pnpm mcode
 ```
 
+Bunny 启动时会打开共享主会话。多个 Worker 等待回答时，终端会依次显示问卷。可以按数字键，或用方向键选择后按回车。终端每隔几秒检查其他客户端的更新。
+
+在 macOS 上回答桌面端的普通单题单选问卷时，请在 MiniMax Desktop 中保持问卷卡片可见，然后使用同一份配置启动本地构建版。
+
+```bash
+MCODE_TUI_DEFAULT_AGENT=bunny MCODE_BUNNY_DESKTOP_AX=1 node dist/cli.js
+```
+
+此模式需显式启用。只有你选择选项后，终端才会使用 macOS 辅助功能，核对原始工具调用、问卷和题目 ID、题干及全部选项，按下匹配的单选按钮，再读回已保存的答案。启动恢复和清理仍由桌面端负责。辅助功能不可用、卡片无法核实，或需输入自定义文本、查看图片、多选、分步回答时，请在桌面端完成。在终端隐藏问卷会保留桌面端的待答状态。此模式不会代为审批权限、确认计划或操作富卡片。
+
 ## 仓库架构与从源码构建
 
 `TUI / exec / ACP → CliService → Local Applications → Session / Turn / Bunny / Agent Services → Pi / 模型提供方 / 沙盒工具链`

@@ -231,13 +231,35 @@ export function normalizeTuiRuntimeEvent(event: RawTuiRuntimeEvent): TuiRuntimeE
   }
   if (event.type === 'questionnaire.ask') {
     const request = normalizeTuiQuestionnaireRequest(payload.request);
-    if (request) {
-      return compact({
+    const agentName = readString(payload, ['agentName', 'agent_name']);
+    const id = readString(payload, ['requestId', 'request_id']);
+    const owner = request?.requester;
+    if (
+      request &&
+      (!id || id === request.id) &&
+      (!owner || !sessionId || owner.sessionId === sessionId) &&
+      (!owner?.agentName || !agentName || owner.agentName === agentName)
+    ) {
+      return compact({ ...base, type: event.type, request, agentName });
+    }
+  }
+  if (event.type === 'questionnaire.state' && isRecord(payload.state)) {
+    const { requestId, status, dismissedAt } = payload.state;
+    if (
+      sessionId &&
+      typeof requestId === 'string' &&
+      requestId === payload.requestId &&
+      (status === 'answered' ||
+        status === 'expired' ||
+        status === 'dismissed' ||
+        status === 'superseded' ||
+        (status === 'pending' && isFiniteNumber(dismissedAt)))
+    ) {
+      return {
         ...base,
-        type: event.type,
-        request,
-        agentName: readString(payload, ['agentName', 'agent_name']),
-      });
+        type: status === 'superseded' ? 'questionnaire.superseded' : 'questionnaire.dismiss',
+        requestId,
+      };
     }
   }
   if (event.type === 'questionnaire.dismiss' || event.type === 'questionnaire.superseded') {
@@ -519,6 +541,13 @@ export function normalizeTuiQuestionnaireRequest(
   const tool = readQuestionnaireTool(value.tool);
   const purpose = readQuestionnairePurpose(value.purpose);
   if (Object.hasOwn(value, 'purpose') && purpose === undefined) return undefined;
+  if (
+    value.responseMode !== undefined &&
+    value.responseMode !== 'sync' &&
+    value.responseMode !== 'async'
+  ) {
+    return undefined;
+  }
   const modeProjection = readQuestionnaireMode(value);
   if (!modeProjection) return undefined;
   const strictPlanPresentation = readStrictPlanPresentation(value.presentation);
@@ -536,6 +565,7 @@ export function normalizeTuiQuestionnaireRequest(
     ...(tool ? { tool } : {}),
     ...(requester ? { requester } : {}),
     ...(purpose ? { purpose } : {}),
+    ...(value.responseMode ? { responseMode: value.responseMode } : {}),
     ...(modeProjection.mode ? { mode: modeProjection.mode } : {}),
     ...(modeProjection.modePayload ? { modePayload: modeProjection.modePayload } : {}),
     presentation: strictPlanPresentation ?? {

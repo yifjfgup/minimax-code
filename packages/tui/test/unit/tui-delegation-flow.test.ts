@@ -1175,6 +1175,52 @@ describe("TuiDelegationFlow", () => {
     }
   });
 
+  it("still settles a remote Bunny root when the shared question index is empty", async () => {
+    vi.useFakeTimers();
+    const runtimePort = runtime({
+      listPendingQuestionnaireSessionIds: async () => [],
+      getActiveRun: vi
+        .fn()
+        .mockResolvedValueOnce({
+          schemaVersion: 1,
+          sessionId: "root",
+          state: "running",
+          actions: { steer: false },
+        })
+        .mockResolvedValue({
+          schemaVersion: 1,
+          sessionId: "root",
+          state: "idle",
+          actions: { steer: false },
+        }),
+    });
+    const listBackgroundTasks = vi.fn(async () => []);
+    const reconcileQuestions = vi.fn(async () => undefined);
+    const flow = new TuiDelegationFlow({
+      runtime: { ...runtimePort, listBackgroundTasks },
+      currentSession: () => ({ sessionId: "root" }),
+      bunny: true,
+      onChanged: vi.fn(),
+      reconcileQuestions,
+    });
+    try {
+      await flow.refresh();
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(runtimePort.getActiveRun).toHaveBeenCalledTimes(2);
+      const settled = listBackgroundTasks.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(listBackgroundTasks).toHaveBeenCalledTimes(settled);
+      expect(runtimePort.getDelegationSnapshot).toHaveBeenCalledTimes(2);
+      expect(reconcileQuestions).toHaveBeenCalledWith("root");
+      flow.stop();
+      const reads = reconcileQuestions.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(reconcileQuestions).toHaveBeenCalledTimes(reads);
+    } finally {
+      flow.stop();
+    }
+  });
+
   it("does not keep polling when only delivered terminal task history remains", async () => {
     vi.useFakeTimers();
     const listBackgroundTasks = vi.fn(async () => [

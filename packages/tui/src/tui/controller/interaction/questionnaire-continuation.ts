@@ -1,7 +1,6 @@
 import type { TuiChatController } from '../chat-controller.js';
 import {
   buildQuestionnaireReplyAnswers,
-  formatQuestionnaireAnswerSummary,
   type ActiveTuiQuestionnaire,
 } from '../../interaction/questionnaire.js';
 import type { TranscriptStore } from '../../transcript/store.js';
@@ -19,7 +18,7 @@ type ContinuationState = {
 };
 
 export interface QuestionnaireContinuationDependencies {
-  runtime: Pick<TuiInteractionPort, 'replyQuestionnaire'>;
+  runtime: Pick<TuiInteractionPort, 'replyQuestionnaire' | 'replyDesktopQuestionnaire'>;
   controller: TuiChatController;
   transcript: TranscriptStore;
   requestRender(): void;
@@ -39,9 +38,13 @@ export class QuestionnaireContinuation {
   ): Promise<{ ok: boolean; finished: boolean }> {
     const { controller, runtime } = this.dependencies;
     const sessionId = questionnaire.sessionId ?? controller.snapshot().session?.sessionId;
-    this.state = sessionId
-      ? { requestId: questionnaire.request.id, sessionId, finished: false }
-      : undefined;
+    // A coordinator hosts the picker, but a subsequent coordinator Turn cannot
+    // complete another Session's tool call.
+    const owner = questionnaire.request.requester?.sessionId ?? sessionId;
+    this.state =
+      owner && owner === sessionId && !questionnaire.request.responseMode
+        ? { requestId: questionnaire.request.id, sessionId: owner, finished: false }
+        : undefined;
     this.updateTranscript(questionnaire.request.id, {
       status: 'pending',
       detail: 'Sending your answer…',
@@ -51,13 +54,21 @@ export class QuestionnaireContinuation {
 
     let ok: boolean;
     try {
-      ok = await runtime.replyQuestionnaire(
-        questionnaire.agentName ??
-          questionnaire.request.requester?.agentName ??
-          MINIMAX_CODE_DEFAULT_AGENT_NAME,
-        questionnaire.request.id,
-        buildQuestionnaireReplyAnswers(questionnaire, { skipUnanswered }),
-      );
+      const answers = buildQuestionnaireReplyAnswers(questionnaire, { skipUnanswered });
+      if (questionnaire.request.responseMode) {
+        if (!runtime.replyDesktopQuestionnaire) {
+          throw new Error('Open this question in MiniMax Desktop to answer it.');
+        }
+        ok = await runtime.replyDesktopQuestionnaire(questionnaire.request, answers);
+      } else {
+        ok = await runtime.replyQuestionnaire(
+          questionnaire.agentName ??
+            questionnaire.request.requester?.agentName ??
+            MINIMAX_CODE_DEFAULT_AGENT_NAME,
+          questionnaire.request.id,
+          answers,
+        );
+      }
     } catch (error) {
       if (!this.isSessionActive(sessionId)) {
         this.clear(questionnaire.request.id);
@@ -73,8 +84,8 @@ export class QuestionnaireContinuation {
           id: `question:${questionnaire.request.id}`,
           kind: 'question',
           status: 'resolved',
-          title: existing?.title ?? questionnaire.request.title ?? 'Agent needs input',
-          content: existing?.content ?? formatQuestionnaireAnswerSummary(questionnaire),
+          title: 'Question closed',
+          content: '',
           detail: outcome.detail,
           ephemeral: true,
           createdAtMs: existing?.createdAtMs ?? now,
@@ -99,7 +110,10 @@ export class QuestionnaireContinuation {
     if (!finished) {
       this.updateTranscript(questionnaire.request.id, {
         status: 'resolved',
-        detail: 'Answer sent · MCode is continuing…',
+        title: 'Answers sent',
+        detail: questionnaire.request.responseMode
+          ? 'Answer confirmed in MiniMax Desktop.'
+          : 'Answer sent · MCode is continuing…',
         updatedAtMs: Date.now(),
       });
     }

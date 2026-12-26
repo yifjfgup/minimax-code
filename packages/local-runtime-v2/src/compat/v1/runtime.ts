@@ -798,6 +798,19 @@ function createPeripheralApplication(
       host.apiHost.isReadOnlyLegacySession(sessionId),
     ),
     questionnaires: {
+      listPendingSessionIds: () => questionnaires.listPendingSessionIds(),
+      getReceipt: async (input) => {
+        const record = await questionnaires.get(input);
+        if (!record) return undefined;
+        return {
+          sessionId: record.sessionId,
+          status: record.status,
+          dismissedAt: record.dismissedAt,
+          answers: record.replyPayload?.requestId === input.requestId
+            ? record.replyPayload.answers
+            : undefined,
+        };
+      },
       getPending: async (input) =>
         (await questionnaires.getPending(input))?.request ?? undefined,
       getLatestPlanReview: async (input) =>
