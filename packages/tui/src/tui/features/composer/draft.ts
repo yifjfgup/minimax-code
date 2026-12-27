@@ -268,11 +268,16 @@ export class TuiComposerDraft {
     await this.clipboard.releaseAttachments(cleared.attachments);
   }
 
+  /** Release a reservation after its Session left the composer. Leave the new draft intact. */
+  releaseReservedSubmission(captured: TuiComposerDraftSnapshot): Promise<void> {
+    return this.clipboard.releaseAttachments(captured.attachments);
+  }
+
   async completeSubmission(captured: TuiComposerDraftSnapshot): Promise<void> {
     this.removeCaptured(captured);
     this.notifyChanged();
     await Promise.all([
-      this.clipboard.releaseAttachments(captured.attachments),
+      this.releaseReservedSubmission(captured),
       this.releaseDetachedAttachments(),
       this.discardClearedDraft(),
     ]);

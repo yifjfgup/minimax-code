@@ -1309,6 +1309,312 @@ describe("createTuiApp", () => {
     }
   });
 
+  describe("Goal synchronization on the live terminal", () => {
+    // Consume only writes produced by the app. Rendering from the assertion would hide lost frames.
+    function createScreen(
+      tuiMode: "regular" | "fullscreen" = "regular",
+      runtime = createRuntime(),
+    ) {
+      vi.useFakeTimers();
+      const terminal = new FakeTerminal();
+      terminal.columns = 130;
+      terminal.rows = 36;
+      const app = createTuiApp({
+        runtime,
+        terminal,
+        version: "test",
+        workspaceDir: "/workspace",
+        tuiMode,
+      });
+      const screen = new VirtualTerminalScreen(terminal.columns, terminal.rows);
+      let cursor = 0;
+      const viewport = () => {
+        while (cursor < terminal.writes.length) screen.feed(terminal.writes[cursor++]);
+        return screen.viewportText();
+      };
+      const close = async () => {
+        await app.stop();
+        screen.dispose();
+        vi.useRealTimers();
+      };
+      const start = async () => {
+        app.start();
+        await app.ready;
+        await app.submit("/goal Original objective");
+        await vi.advanceTimersByTimeAsync(350);
+        expect(viewport()).toContain("Original objective · /goal pause");
+        return vi.mocked(runtime.createGoal).mock.results[0].value;
+      };
+      return { runtime, terminal, app, viewport, close, start };
+    }
+
+    it.each(["regular", "fullscreen"] as const)(
+      "reconciles an external Goal clear on the visible %s screen without input or a redraw request",
+      async (tuiMode) => {
+        const { runtime, terminal, app, viewport, close, start } = createScreen(tuiMode);
+        try {
+          await start();
+          terminal.input?.("untouched draft");
+          expect(app.editor.focused).toBe(true);
+          const cursor = app.editor.getCursor();
+          vi.mocked(runtime.getGoal).mockResolvedValue(undefined);
+          await vi.advanceTimersByTimeAsync(3000);
+          expect(viewport()).not.toMatch(/◎ Goal|Original objective|\/goal (pause|edit|clear)/);
+          expect(viewport()).not.toContain("No Goal exists");
+          expect(app.editor.getText()).toBe("untouched draft");
+          expect(app.editor.getCursor()).toEqual(cursor);
+          expect(app.editor.focused).toBe(true);
+          expect(runtime.sendMessage).not.toHaveBeenCalled();
+          expect(runtime.clearGoal).not.toHaveBeenCalled();
+          expect(runtime.abortSession).not.toHaveBeenCalled();
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    it.each(["regular", "fullscreen"] as const)(
+      "uses focus-in for empty discovery without inserting reports into the %s editor",
+      async (tuiMode) => {
+        const { runtime, terminal, app, viewport, close, start } = createScreen(tuiMode);
+        try {
+          const first = await start();
+          terminal.input?.("draft");
+          const cursor = app.editor.getCursor();
+          terminal.input?.("\x1b[O");
+          vi.mocked(runtime.getGoal).mockResolvedValue(undefined);
+          await vi.advanceTimersByTimeAsync(2_300);
+          expect(viewport()).not.toContain("◎ Goal");
+          vi.mocked(runtime.getGoal)
+            .mockClear()
+            .mockResolvedValue({
+              ...first,
+              goalId: "new",
+              objective: "Recovered",
+              status: "paused",
+            });
+          await vi.advanceTimersByTimeAsync(3_000);
+          expect(runtime.getGoal).not.toHaveBeenCalled();
+          terminal.input?.("\x1b[I");
+          await vi.advanceTimersByTimeAsync(100);
+          expect(viewport()).toContain("Recovered · /goal resume");
+          expect(runtime.getGoal).toHaveBeenCalledExactlyOnceWith("session-1");
+          expect(app.editor.getText()).toBe("draft");
+          expect(app.editor.getCursor()).toEqual(cursor);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    it("preserves a single real completion receipt after silent background discovery", async () => {
+      const runtime = createRuntime();
+      const completed = Promise.withResolvers<Awaited<ReturnType<TuiRuntime["createGoal"]>>>();
+      vi.mocked(runtime.watchEvents).mockImplementationOnce(async function* events(signal) {
+        const goal = await completed.promise;
+        for (const sessionId of ["other", goal.sessionId, goal.sessionId]) {
+          yield {
+            type: "thread_goal.updated" as const,
+            sessionId,
+            goal: { ...goal, sessionId },
+            source: "test",
+            timestampMs: 100,
+          };
+        }
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      });
+      const { start, viewport, close } = createScreen("regular", runtime);
+      try {
+        const first = await start();
+        const done = { ...first, status: "complete" as const, updatedAt: first.updatedAt + 1 };
+        vi.mocked(runtime.getGoal).mockResolvedValue(done);
+        await vi.advanceTimersByTimeAsync(2_400);
+        expect(viewport()).not.toMatch(/◎ Goal|Goal complete/);
+        completed.resolve(done);
+        await vi.advanceTimersByTimeAsync(150);
+        expect(viewport().match(/Goal complete/g)).toHaveLength(1);
+        expect(viewport()).not.toContain("◎ Goal");
+        expect(runtime.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        await close();
+      }
+    });
+
+    it("reconciles an explicit /goal query before the periodic check", async () => {
+      const { runtime, app, viewport, close, start } = createScreen();
+      try {
+        const first = await start();
+        vi.mocked(runtime.getGoal)
+          .mockClear()
+          .mockResolvedValue({
+            ...first,
+            goalId: "new",
+            objective: "Replacement",
+          });
+        await app.submit("/goal");
+        await vi.advanceTimersByTimeAsync(80);
+        expect(viewport()).not.toContain("Original objective");
+        expect(viewport()).toContain("Replacement · /goal pause");
+        vi.mocked(runtime.getGoal).mockResolvedValue(undefined);
+        await app.submit("/goal");
+        await vi.advanceTimersByTimeAsync(80);
+        expect(runtime.getGoal).toHaveBeenCalledTimes(2);
+        expect(viewport()).toContain("No Goal exists for the active Session.");
+        // The inquiry and its action hints remain in history above the empty notice.
+        expect(viewport()).toContain("Objective: Replacement");
+        expect(viewport()).not.toContain("◎ Goal");
+        expect(viewport().split("No Goal exists").at(-1)).not.toContain("/goal pause");
+      } finally {
+        await close();
+      }
+    });
+
+    it("rechecks on resume, keeps a missed clear independent of failed reconnect effects and stops cleanly", async () => {
+      const { runtime, app, viewport, start, close } = createScreen();
+      try {
+        const first = await start();
+        await app.suspend();
+        vi.mocked(runtime.getGoal).mockClear().mockResolvedValue(undefined);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(runtime.getGoal).not.toHaveBeenCalled();
+        const calls: string[] = [];
+        vi.mocked(runtime.watchEvents).mockImplementationOnce(async function* events(signal) {
+          calls.push("armed");
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          yield* [];
+        });
+        vi.mocked(runtime.getGoal).mockImplementationOnce(async () => {
+          calls.push("read");
+          return undefined;
+        });
+        vi.mocked(runtime.getPendingQuestionnaire).mockRejectedValueOnce(new Error("offline"));
+        await app.resume();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(calls).toEqual(["armed", "read"]);
+        expect(viewport()).not.toContain("◎ Goal");
+        await app.suspend();
+        const late = Promise.withResolvers<typeof first>();
+        vi.mocked(runtime.getGoal).mockReturnValueOnce(late.promise);
+        await app.resume();
+        await vi.advanceTimersByTimeAsync(50);
+        const reads = vi.mocked(runtime.getGoal).mock.calls.length;
+        await app.stop();
+        const writes = viewport();
+        late.resolve(first);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(runtime.getGoal).toHaveBeenCalledTimes(reads);
+        expect(viewport()).toBe(writes);
+      } finally {
+        await close();
+      }
+    });
+
+    it("recovers a missed clear on stream reconnect before the next periodic read", async () => {
+      const runtime = createRuntime();
+      const disconnect = Promise.withResolvers<void>();
+      vi.mocked(runtime.watchEvents).mockImplementationOnce(async function* initial() {
+        await disconnect.promise;
+        yield* [];
+      });
+      const { start, viewport, close } = createScreen("regular", runtime);
+      try {
+        await start();
+        vi.mocked(runtime.getGoal).mockClear().mockResolvedValue(undefined);
+        disconnect.resolve();
+        await vi.advanceTimersByTimeAsync(800);
+        expect(runtime.watchEvents).toHaveBeenCalledTimes(2);
+        expect(runtime.getGoal).toHaveBeenCalledExactlyOnceWith("session-1");
+        expect(viewport()).not.toContain("◎ Goal");
+      } finally {
+        await close();
+      }
+    });
+
+    it("does not interrupt a live response, reset the editor or issue another Turn when the Goal disappears", async () => {
+      const { start, runtime, viewport, terminal, app, close } = createScreen();
+      const gate = Promise.withResolvers<void>();
+      vi.mocked(runtime.sendMessage).mockImplementationOnce(async function* streaming() {
+        yield { type: "delta", turnId: "live", content: "Partial response" };
+        await gate.promise;
+        yield { type: "delta", turnId: "live", content: " finished" };
+        yield { type: "done", turnId: "live" };
+      });
+      try {
+        await start();
+        const response = app.submit("Continue working");
+        await vi.advanceTimersByTimeAsync(120);
+        expect(app.controller.snapshot().status).toBe("running");
+        terminal.input?.("keep typing");
+        const cursor = app.editor.getCursor();
+        vi.mocked(runtime.getGoal).mockResolvedValue(undefined);
+        await vi.advanceTimersByTimeAsync(2_400);
+        expect(viewport()).not.toContain("◎ Goal");
+        expect(app.controller.snapshot().status).toBe("running");
+        expect(app.editor.getText()).toBe("keep typing");
+        expect(app.editor.getCursor()).toEqual(cursor);
+        expect(runtime.abortSession).not.toHaveBeenCalled();
+        expect(runtime.sendMessage).toHaveBeenCalledOnce();
+        gate.resolve();
+        await response;
+        await vi.advanceTimersByTimeAsync(200);
+        expect(viewport()).toContain("Partial response finished");
+        expect(runtime.sendMessage).toHaveBeenCalledOnce();
+      } finally {
+        gate.resolve();
+        await close();
+      }
+    });
+
+    it("leaves a scrolled fullscreen viewport in place when a paused Goal disappears", async () => {
+      const { start, runtime, terminal, app, close, viewport } = createScreen("fullscreen");
+      try {
+        await start();
+        await app.submit("/goal pause");
+        for (let i = 0; i < 18; i++) await app.submit(`History ${i}`);
+        await vi.advanceTimersByTimeAsync(350);
+        expect(viewport()).toContain("◎ Goal · Paused");
+        terminal.input?.("\x1b[5~");
+        await vi.advanceTimersByTimeAsync(100);
+        const screen = app.tui as TuiAltScreen;
+        expect(screen.isFollowingOutput).toBe(false);
+        const top = screen.viewportTop;
+        vi.mocked(runtime.getGoal).mockResolvedValue(undefined);
+        await vi.advanceTimersByTimeAsync(2_200);
+        expect(viewport()).not.toContain("◎ Goal");
+        expect(screen.isFollowingOutput).toBe(false);
+        expect(screen.viewportTop).toBe(top);
+        expect(runtime.sendMessage).toHaveBeenCalledTimes(18);
+      } finally {
+        await close();
+      }
+    });
+
+    it("does not hold up Session activation or later projections behind a stuck read", async () => {
+      const { runtime, app, start, viewport, close } = createScreen();
+      try {
+        const first = await start();
+        const late = Promise.withResolvers<typeof first>();
+        vi.mocked(runtime.getGoal).mockReturnValueOnce(late.promise);
+        await app.openSession("session-2");
+        await vi.advanceTimersByTimeAsync(100);
+        expect(runtime.getGoal).toHaveBeenLastCalledWith("session-2");
+        expect(viewport()).not.toContain("◎ Goal");
+        await app.openSession("session-1");
+        await vi.advanceTimersByTimeAsync(100);
+        late.resolve({ ...first, goalId: "other", sessionId: "session-2", objective: "Stale" });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(viewport()).toContain("Original objective · /goal pause");
+        expect(viewport()).not.toContain("Stale");
+      } finally {
+        await close();
+      }
+    });
+  });
+
   it("runs /goal through Runtime ownership and renders the active Goal above the Composer", async () => {
     const runtime = createRuntime();
     const app = createTuiApp({

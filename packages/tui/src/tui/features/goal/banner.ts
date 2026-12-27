@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ChalkInstance } from 'chalk';
 import type { GlobalThreadGoal } from '@mavis/shared/global-events';
 import { formatTuiDuration } from '../../rendering/duration.js';
@@ -33,21 +34,29 @@ export class TuiGoalBanner implements Component {
     this.chalk = options.chalk ?? tuiChalk;
   }
 
+  /** Runtime projects the running clock too. Normal elapsed time needs no new render baseline. */
+  matches(goal: GlobalThreadGoal | undefined): boolean {
+    const current = this.goal;
+    if (!current || !goal) return current === goal;
+    const elapsedMatches = goal.timeUsedSeconds <= this.elapsedSeconds(this.now());
+    return elapsedMatches && isDeepStrictEqual(displayFields(current), displayFields(goal));
+  }
+
   setGoal(goal: GlobalThreadGoal | undefined): void {
     const now = this.now();
-    const continuesActiveGoal =
+    const sameGoal =
       goal !== undefined &&
-      this.goal !== undefined &&
-      goal.goalId === this.goal.goalId &&
-      goal.status === 'active' &&
-      this.goal.status === 'active';
-    const currentSeconds = continuesActiveGoal ? this.elapsedSeconds(now) : 0;
+      goal.goalId === this.goal?.goalId &&
+      goal.sessionId === this.goal.sessionId;
+    const continuesActiveGoal =
+      sameGoal && goal.status === 'active' && this.goal?.status === 'active';
+    const currentSeconds = sameGoal ? this.elapsedSeconds(now) : 0;
 
     this.goal = goal;
-    this.baselineSeconds = goal
-      ? Math.max(goal.timeUsedSeconds, continuesActiveGoal ? currentSeconds : 0)
-      : 0;
-    this.baselineAtMs = now;
+    if (!continuesActiveGoal || goal.timeUsedSeconds > currentSeconds) {
+      this.baselineSeconds = Math.max(goal?.timeUsedSeconds ?? 0, currentSeconds);
+      this.baselineAtMs = now;
+    }
     if (goal?.status === 'active' && this.animate && !this.animationPaused) this.startTimer();
     else this.stopTimer();
     this.requestRender();
@@ -126,6 +135,17 @@ export class TuiGoalBanner implements Component {
     clearInterval(this.timer);
     this.timer = undefined;
   }
+}
+
+function displayFields(goal: GlobalThreadGoal) {
+  // Event normalization may omit fields that the read port returns explicitly unset.
+  return {
+    ...goal,
+    updatedAt: undefined,
+    timeUsedSeconds: undefined,
+    executionWait: goal.executionWait ?? null,
+    lastVerification: goal.lastVerification ?? null,
+  };
 }
 
 export function formatGoalElapsed(rawSeconds: number): string {

@@ -413,6 +413,9 @@ export class TuiRuntimeEventFlow {
     let lastStreamFailureAtMs: number | undefined;
     const observability = this.options.observability ?? noopTuiObservability;
     const reconcileConnection = async () => {
+      if (this.options.isStopped() || busController.signal.aborted) return;
+      // Already subscribed. Goal recovery is independent of the other snapshot reads.
+      this.options.goalFlow?.refresh(this.options.controller.snapshot().session?.sessionId, 'connected');
       await this.options.delegationFlow.refresh();
       if (this.options.isStopped() || busController.signal.aborted) return;
       this.options.stateStore.dispatch({ type: 'connection/subscribed' });
@@ -422,7 +425,6 @@ export class TuiRuntimeEventFlow {
       this.applyActiveSessionProjection();
       await this.reconcileCurrentSessionFromRuntime();
       this.options.controller.refreshStatusMetricsNow();
-      await this.options.goalFlow?.refresh(this.options.controller.snapshot().session?.sessionId);
       if (this.options.isStopped() || busController.signal.aborted) return;
       if (reconnectAttempt > 0) {
         this.breadcrumb('cli.runtime.events.reconnected', { attempt: reconnectAttempt });

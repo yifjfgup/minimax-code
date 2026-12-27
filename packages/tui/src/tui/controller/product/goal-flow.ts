@@ -1,3 +1,4 @@
+import type { GlobalThreadGoal } from '@mavis/shared/global-events';
 import type { TuiGoalPort } from '../../../runtime/port.js';
 import type { TuiThreadGoalEvent } from '../../../types/runtime-events.js';
 import {
@@ -6,11 +7,9 @@ import {
 } from '../../../application/thread-goal-command.js';
 import { formatTuiActionFailure } from '../../../user-facing-failure.js';
 import type { TuiComposerDraft, TuiComposerDraftSnapshot } from '../../features/composer/draft.js';
-import {
-  formatGoalCompletionReceipt,
-  formatGoalSummary,
-  type TuiGoalBanner,
-} from '../../features/goal/banner.js';
+import { formatGoalSummary, type TuiGoalBanner } from '../../features/goal/banner.js';
+import type { ResourceReconciler } from '../runtime/resource-reconciler.js';
+import { TuiGoalSync } from './goal-sync.js';
 import type { TuiSurfaceHost } from '../../shell/surface-host.js';
 import type { Editor } from '../../widgets/editor/editor.js';
 
@@ -18,8 +17,9 @@ export type TuiGoalCommandDisposition = 'consumed' | 'retained';
 
 export interface TuiGoalFlowOptions {
   readonly runtime: TuiGoalPort;
+  readonly resources: ResourceReconciler;
   readonly currentSessionId: () => string | undefined;
-  readonly ensureSessionId?: () => Promise<string | undefined>;
+  readonly ensureSessionId?: (onResolved: (id: string) => void) => Promise<string | undefined>;
   readonly banner: TuiGoalBanner;
   readonly composerDraft: TuiComposerDraft;
   readonly editor: Editor;
@@ -39,13 +39,22 @@ export interface TuiGoalFlowOptions {
 export const TUI_GOAL_LIVE_RUN_HINT_SUFFIX =
   'The current response keeps running; press Esc to interrupt it.';
 
+interface GoalOperation {
+  target?: string;
+  finish?: () => void;
+}
+
 export class TuiGoalFlow {
-  private refreshSequence = 0;
+  private active?: TuiGoalSync;
+  private creating?: GoalOperation;
+  private disposed = false;
+  private readonly retiredIds = new Set<string>();
   private readonly announcedCompletedGoalIds = new Set<string>();
 
   constructor(private readonly options: TuiGoalFlowOptions) {}
 
   async execute(rawArgs: string): Promise<TuiGoalCommandDisposition> {
+    if (this.disposed) return 'consumed';
     const intent = parseTuiThreadGoalCommand(rawArgs);
     if (intent.kind === 'help') {
       this.options.append(TUI_THREAD_GOAL_COMMAND_HELP);
@@ -56,11 +65,26 @@ export class TuiGoalFlow {
       return 'retained';
     }
     const captured = this.options.composerDraft.capture();
+    const operation: GoalOperation = { target: this.options.currentSessionId() };
+    let scope: TuiGoalSync | undefined;
 
     try {
-      let sessionId = this.options.currentSessionId();
+      let sessionId = operation.target;
       if (!sessionId && intent.kind === 'create') {
-        sessionId = await this.options.ensureSessionId?.();
+        // ensureSession can activate the Session and trigger hydration before it returns.
+        this.creating = operation;
+        sessionId = await this.options.ensureSessionId?.((id) => {
+          operation.target = id;
+        });
+        if (
+          this.creating !== operation ||
+          this.disposed ||
+          (operation.target && operation.target !== sessionId) ||
+          this.options.currentSessionId() !== sessionId
+        ) {
+          return 'consumed';
+        }
+        this.creating = undefined;
       }
       if (!sessionId) {
         this.options.append(
@@ -71,20 +95,31 @@ export class TuiGoalFlow {
         );
         return 'retained';
       }
-      const operationSequence = ++this.refreshSequence;
       if (!this.options.runtime.isGoalEnabled()) {
+        this.reset();
         this.options.append('Thread Goal is disabled in the current Runtime.', 'warning');
         return 'retained';
       }
-      const existing = await this.options.runtime.getGoal(sessionId);
-      if (!this.canProjectOperation(sessionId, operationSequence)) return 'consumed';
+      scope = this.bind(sessionId);
+      operation.finish ??= scope.reads.beginForeground();
+      const before = scope.version;
+      const result = await this.options.runtime.getGoal(sessionId);
+      if (!this.isCurrent(scope)) return 'consumed';
+      if (result && result.sessionId !== sessionId) throw new Error('Unexpected Goal Session.');
+      const changed = scope.version !== before;
+      const existing = changed ? scope.goal : result;
+      if ((changed && existing?.goalId !== result?.goalId) || !scope.commit(existing)) {
+        scope.reads.request('changed-during-command');
+        this.options.append('The Goal changed. Check /goal before retrying.', 'warning');
+        return 'retained';
+      }
       if (intent.kind === 'create') {
         return await this.setObjective(
           sessionId,
           intent.objective,
           intent.tokenBudget,
           existing,
-          operationSequence,
+          scope,
           captured,
         );
       }
@@ -100,8 +135,8 @@ export class TuiGoalFlow {
         const updated = await this.options.runtime.patchGoal(sessionId, {
           tokenBudget: intent.tokenBudget,
         });
-        if (this.canProjectOperation(sessionId, operationSequence)) {
-          this.options.banner.setGoal(updated);
+        if (this.isCurrent(scope)) {
+          scope.commit(updated);
           this.options.setHint(
             intent.tokenBudget === null ? 'Goal budget cleared.' : 'Goal budget updated.',
           );
@@ -118,8 +153,8 @@ export class TuiGoalFlow {
       }
       if (intent.kind === 'clear') {
         await this.options.runtime.clearGoal(sessionId);
-        if (this.canProjectOperation(sessionId, operationSequence)) {
-          this.options.banner.setGoal(undefined);
+        if (this.isCurrent(scope)) {
+          if (scope.goal?.goalId === existing.goalId) scope.commit(undefined);
           this.options.setHint(this.withLiveRunNotice('Goal cleared.'));
           this.options.onChanged();
         }
@@ -134,8 +169,8 @@ export class TuiGoalFlow {
       }
       const status = intent.kind === 'pause' ? 'paused' : 'active';
       const updated = await this.options.runtime.patchGoal(sessionId, { status });
-      if (this.canProjectOperation(sessionId, operationSequence)) {
-        this.options.banner.setGoal(updated);
+      if (this.isCurrent(scope)) {
+        scope.commit(updated);
         this.options.setHint(
           status === 'paused' ? this.withLiveRunNotice('Goal paused.') : 'Goal resumed.',
         );
@@ -143,8 +178,20 @@ export class TuiGoalFlow {
       }
       return 'consumed';
     } catch (error) {
+      if (this.disposed || (scope && !this.isCurrent(scope))) return 'consumed';
+      if (
+        !scope &&
+        intent.kind === 'create' &&
+        this.options.currentSessionId() !== operation.target
+      ) {
+        return 'consumed';
+      }
+      scope?.reads.request('command-failed');
       this.appendFailure(error);
       return 'retained';
+    } finally {
+      if (this.creating === operation) this.creating = undefined;
+      operation.finish?.();
     }
   }
 
@@ -155,79 +202,101 @@ export class TuiGoalFlow {
   async resumeBlocked(): Promise<'not-blocked' | 'resumed' | 'failed'> {
     const goal = this.options.banner.getGoal();
     const sessionId = this.options.currentSessionId();
-    if (!goal || goal.status !== 'blocked' || !sessionId || goal.sessionId !== sessionId) {
+    if (
+      this.disposed ||
+      !goal ||
+      goal.status !== 'blocked' ||
+      !sessionId ||
+      goal.sessionId !== sessionId
+    ) {
       return 'not-blocked';
     }
+    const scope = this.bind(sessionId);
+    const finish = scope.reads.beginForeground();
     try {
       const updated = await this.options.runtime.patchGoal(sessionId, { status: 'active' });
-      if (this.options.currentSessionId() === sessionId) {
-        this.options.banner.setGoal(updated);
+      if (this.isCurrent(scope)) {
+        scope.commit(updated);
         this.options.setHint('Goal resumed.');
         this.options.onChanged();
       }
       return 'resumed';
     } catch (error) {
-      this.appendFailure(error);
+      if (this.isCurrent(scope)) {
+        scope.reads.request('resume-failed');
+        this.appendFailure(error);
+      }
       return 'failed';
+    } finally {
+      finish();
     }
   }
 
-  async refresh(sessionId = this.options.currentSessionId()): Promise<void> {
-    const sequence = ++this.refreshSequence;
+  // Enqueue only. A slow Goal port must not block the event stream or Session activation.
+  refresh(sessionId = this.options.currentSessionId(), reason = 'activation'): void {
+    if (this.disposed || sessionId !== this.options.currentSessionId()) return;
     if (!sessionId) {
-      this.options.banner.setGoal(undefined);
+      if (this.active) this.reset();
       return;
     }
-    try {
-      if (!this.options.runtime.isGoalEnabled()) {
-        if (sequence === this.refreshSequence) this.options.banner.setGoal(undefined);
-        return;
-      }
-      const goal = await this.options.runtime.getGoal(sessionId);
-      if (sequence === this.refreshSequence && this.options.currentSessionId() === sessionId) {
-        this.options.banner.setGoal(goal?.status === 'complete' ? undefined : goal);
-        this.options.onChanged();
-      }
-    } catch {
-      if (sequence === this.refreshSequence && this.options.currentSessionId() === sessionId) {
-        this.options.banner.setGoal(undefined);
-      }
+    this.bind(sessionId).reads.request(reason);
+  }
+
+  private bind(sessionId: string): TuiGoalSync {
+    if (this.active?.sessionId === sessionId) return this.active;
+    if (this.active) this.reset();
+    const scope = new TuiGoalSync(
+      sessionId,
+      this.options,
+      this.retiredIds,
+      this.announcedCompletedGoalIds,
+    );
+    this.active = scope;
+    if (this.creating?.target === sessionId) {
+      this.creating.finish = scope.reads.beginForeground();
     }
+    return scope;
   }
 
   reset(): void {
-    this.refreshSequence += 1;
-    this.options.banner.setGoal(undefined);
+    this.creating = undefined;
+    this.active?.reads.dispose();
+    this.active = undefined;
+    if (this.options.banner.getGoal()) {
+      this.options.banner.setGoal(undefined);
+      this.options.onChanged();
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.creating = undefined;
+    this.active?.reads.dispose();
+    this.active = undefined;
   }
 
   project(event: TuiThreadGoalEvent): void {
-    if (event.sessionId !== this.options.currentSessionId()) return;
-    this.refreshSequence += 1;
-    if (event.type === 'thread_goal.updated') {
-      if (event.goal.status === 'complete') {
-        this.options.banner.setGoal(undefined);
-        if (!this.announcedCompletedGoalIds.has(event.goal.goalId)) {
-          this.announcedCompletedGoalIds.add(event.goal.goalId);
-          this.options.append(formatGoalCompletionReceipt(event.goal));
-        }
-      } else {
-        this.options.banner.setGoal(event.goal);
+    if (this.disposed || event.sessionId !== this.options.currentSessionId()) return;
+    if (event.type === 'thread_goal.updated' && event.goal.sessionId !== event.sessionId) return;
+    const scope = this.bind(event.sessionId);
+    try {
+      if (!this.options.runtime.isGoalEnabled()) {
+        this.reset();
+        return;
       }
-    } else if (
-      !this.options.banner.getGoal() ||
-      this.options.banner.getGoal()?.goalId === event.goalId
-    ) {
-      this.options.banner.setGoal(undefined);
+    } catch {
+      scope.reads.request('unavailable');
+      return;
     }
-    this.options.onChanged();
+    scope.project(event);
   }
 
   private async setObjective(
     sessionId: string,
     objective: string,
     tokenBudget: number | null | undefined,
-    existing: Awaited<ReturnType<TuiGoalPort['getGoal']>>,
-    operationSequence: number,
+    existing: GlobalThreadGoal | undefined,
+    scope: TuiGoalSync,
     captured: TuiComposerDraftSnapshot,
   ): Promise<TuiGoalCommandDisposition> {
     if (existing && existing.status !== 'complete') {
@@ -242,47 +311,51 @@ export class TuiGoalFlow {
         objective,
         ...(tokenBudget !== undefined ? { tokenBudget } : {}),
       });
-      if (this.canProjectOperation(sessionId, operationSequence)) {
-        this.options.banner.setGoal(updated);
+      if (this.isCurrent(scope)) {
+        scope.commit(updated);
         this.options.setHint('Goal objective updated.');
         this.options.onChanged();
       }
       return 'consumed';
     }
 
-    let reserved: TuiComposerDraftSnapshot | undefined;
+    const { composerDraft } = this.options;
+    composerDraft.reserveSubmission(captured);
+    let created: GlobalThreadGoal;
     try {
-      reserved = captured;
-      this.options.composerDraft.reserveSubmission(captured);
-      const created = await this.options.runtime.createGoal({
+      created = await this.options.runtime.createGoal({
         sessionId,
         objective,
         ...(tokenBudget !== undefined ? { tokenBudget } : {}),
         ...(captured.attachments.length > 0 ? { attachments: captured.attachments } : {}),
       });
-      if (this.canProjectOperation(sessionId, operationSequence)) {
-        this.options.banner.setGoal(created);
-        this.options.setHint('Goal started.');
-        this.options.onChanged();
-      }
-      await this.options.composerDraft.completeSubmission(reserved).catch((error: unknown) => {
-        this.options.append(
-          formatTuiActionFailure(error, {
-            summary: "Couldn't clean up the submitted Goal attachments.",
-            nextStep: 'The Goal was still created.',
-          }),
-          'warning',
-        );
-      });
-      return 'consumed';
     } catch (error) {
-      if (reserved) this.options.composerDraft.restoreSubmission(reserved);
+      if (this.isCurrent(scope)) composerDraft.restoreSubmission(captured);
+      else await composerDraft.releaseReservedSubmission(captured);
       throw error;
     }
+    if (!this.isCurrent(scope)) {
+      await composerDraft.releaseReservedSubmission(captured);
+      return 'consumed';
+    }
+    scope.commit(created);
+    this.options.setHint('Goal started.');
+    this.options.onChanged();
+    await composerDraft.completeSubmission(captured).catch((error: unknown) => {
+      if (!this.isCurrent(scope)) return;
+      this.options.append(
+        formatTuiActionFailure(error, {
+          summary: "Couldn't clean up the submitted Goal attachments.",
+          nextStep: 'The Goal was still created.',
+        }),
+        'warning',
+      );
+    });
+    return 'consumed';
   }
 
-  private canProjectOperation(sessionId: string, sequence: number): boolean {
-    return sequence === this.refreshSequence && this.options.currentSessionId() === sessionId;
+  private isCurrent(scope: TuiGoalSync): boolean {
+    return this.active === scope && scope.sessionId === this.options.currentSessionId();
   }
 
   private appendFailure(error: unknown): void {

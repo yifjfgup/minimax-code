@@ -610,7 +610,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.lastClick = undefined;
 			return { consume: true };
 		}
-		if (data === FOCUS_IN) return { consume: true };
+		// Let application listeners observe focus-in. The base TUI keeps it out of the editor.
+		if (data === FOCUS_IN) return undefined;
 
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {

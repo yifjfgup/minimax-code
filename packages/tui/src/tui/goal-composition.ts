@@ -3,6 +3,7 @@ import { readTuiClipboardText } from '../host/clipboard-text.js';
 import { TuiClipboardImageError } from '../host/clipboard-image.js';
 import type { TuiChatController } from './controller/chat-controller.js';
 import type { TuiChromeFlow } from './controller/product/chrome-flow.js';
+import type { ResourceReconciler } from './controller/runtime/resource-reconciler.js';
 import { TuiGoalFlow } from './controller/product/goal-flow.js';
 import { parseTuiBashInput } from './commands/bash-input.js';
 import { resolveTuiAttachment } from './features/composer/attachments.js';
@@ -13,6 +14,7 @@ import type { Editor, EditorAttachmentPlaceholder } from './widgets/editor/edito
 
 interface TuiGoalCompositionOptions {
   readonly app: CreateTuiAppOptions;
+  readonly resources: ResourceReconciler;
   readonly controller: TuiChatController;
   readonly banner: TuiGoalBanner;
   readonly editor: Editor;
@@ -109,7 +111,9 @@ export function createTuiGoalComposition(options: TuiGoalCompositionOptions): {
   const goalFlow = new TuiGoalFlow({
     runtime: options.app.runtime,
     currentSessionId: () => options.controller.snapshot().session?.sessionId,
-    ensureSessionId: async () => (await options.controller.ensureSession()).sessionId,
+    resources: options.resources,
+    ensureSessionId: async (onResolved) =>
+      (await options.controller.ensureSession(onResolved)).sessionId,
     banner: options.banner,
     composerDraft,
     editor: options.editor,

@@ -233,14 +233,13 @@ export class TuiSessionFlow {
       this.options.interactionFlow.recover(targetSessionId),
     );
     const activeRunHydration = this.options.activeRunFlow.refresh(true);
-    const goalHydration = this.options.goalFlow?.refresh(targetSessionId);
+    this.options.goalFlow?.refresh(targetSessionId);
     await Promise.all([
       queueHydration,
       modelHydration,
       decisionHydration,
       delegationHydration,
       activeRunHydration,
-      goalHydration,
     ]);
     this.reconcileRuntimeProjection(targetSessionId);
     this.options.onChanged();

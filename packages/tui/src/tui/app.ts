@@ -52,6 +52,7 @@ import { resolveTuiProductFeatures } from './product-features.js';
 import { createTuiTranscriptExporter } from '../host/transcript-export.js';
 import type { CreateTuiAppOptions, TuiApp, TuiStopOptions } from '../types/tui-app.js';
 import { createTuiGoalComposition } from './goal-composition.js';
+import { ResourceReconciler } from './controller/runtime/resource-reconciler.js';
 import type { TuiGoalFlow } from './controller/product/goal-flow.js';
 import { createTuiSessionLifecycleBridge } from './controller/session-lifecycle-bridge.js';
 import { parseTuiStatusLineItems as parseStatusItems } from './shell/status-line-items.js';
@@ -84,6 +85,11 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     writeClipboardText,
   } = createTuiApplicationRenderer(options);
   const stateStore = new TuiStateStore(createTuiState());
+  const resources = new ResourceReconciler(undefined, (failures) => {
+    options.incidentReporter?.breadcrumb('cli.runtime.reconcile.failed', { failures });
+  });
+  // The event iterator must be armed before the first background snapshot.
+  resources.suspend();
   const productFeatures = resolveTuiProductFeatures(options.productFeatures);
   const exportTranscript =
     options.exportTranscript ??
@@ -190,7 +196,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       if (stateStore.snapshot().activeSessionId !== sessionId) {
         stateStore.dispatch({ type: 'session/activate', sessionId });
         sessionMutationFlow?.reconcileSession();
-        void goalFlow?.refresh(sessionId);
+        goalFlow?.refresh(sessionId);
       }
       updateChrome(snapshot);
       activeRunFlow?.schedule(snapshot);
@@ -267,6 +273,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     hasLiveRun,
   });
   const goalComposition = createTuiGoalComposition({
+    resources,
     editAttachmentPlaceholders: () => sessionMutationFlow.retainedEditAttachments(),
     editAttachmentCount: () => sessionMutationFlow.editAttachmentCount(),
     app: options,
@@ -950,6 +957,11 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     onSubmissionSettled: (submissionToken) => draftLifecycle?.settleSubmission(submissionToken),
     requestInteractionRender,
   });
+  const detachFocus = renderer.addInputListener((data) => {
+    if (data !== '\x1b[I') return;
+    if (isTuiActive()) goalFlow?.refresh(undefined, 'focus');
+    return { consume: true };
+  });
   const detachInputFlow = inputFlow.attach();
   chromeFlow = new TuiChromeFlow({
     keybindings: options.keybindings,
@@ -1007,7 +1019,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       permissionModeFlow.refresh().catch(() => undefined),
       planModeFlow.refreshCapabilities().catch(() => undefined),
     ]);
-    await goalFlow?.refresh();
+    goalFlow?.refresh(undefined, 'ready');
   });
   const { openSession, continueLatestSession } = createTuiApplicationSessionActions({
     ready,
@@ -1024,7 +1036,10 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     terminalTitle.dispose();
     terminalProgramStatus.dispose();
     const bashStopped = bashFlow.stop();
+    detachFocus();
     detachInputFlow();
+    goalFlow?.dispose();
+    resources.dispose();
     composerDraft.abortClipboardRead();
     runtimeEventFlow.stop();
     sessionFlow.stop();
@@ -1071,6 +1086,8 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
   async function suspend(): Promise<void> {
     if (!started || stopped || suspended) return;
     suspended = true;
+    resources.suspend();
+    goal.setAnimationPaused(true);
     terminalNotifications.setActive(false);
     terminalTitle.setActive(false);
     terminalProgramStatus.setActive(false);
@@ -1087,6 +1104,8 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     terminalProgramStatus.setActive(true);
     updateChrome(controller.snapshot());
     runtimeEventFlow.restart();
+    resources.resume();
+    goal.setAnimationPaused(interaction.isActive());
     tui.requestRender(true);
     draftLifecycle?.resume();
   }
@@ -1111,6 +1130,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       updateChrome(controller.snapshot());
       surfaceHost.setChatFocus(editor);
       runtimeEventFlow.start();
+      resources.resume();
       renderer.start();
       themeRendering.start();
       void codexHandoffFlow.detect().catch(() => undefined);
@@ -1118,7 +1138,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
         .refreshSelectedModel(controller.snapshot().session?.sessionId)
         .catch(() => undefined);
       void activeRunFlow.refresh().catch(() => undefined);
-      void goalFlow?.refresh().catch(() => undefined);
+      goalFlow?.refresh(undefined, 'start');
       checkTuiApplicationUpdate(options, updateNotice, () => stopped, tui);
       void ready.then(() => featureFlow.noticeMcpAuthAttention()).catch(() => undefined);
       noticeConfigIssues();
