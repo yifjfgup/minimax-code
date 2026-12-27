@@ -237,3 +237,11 @@ Remove `L024` when the selected Pi baseline natively matches legacy-terminal `Ct
 - Tradeoff: only covers misreads caused by a blocked event loop. A terminal that genuinely sends the tail later than the timeout keeps the existing behavior; no content-guessing swallow rule is added.
 - Evidence: `tui-stdin-buffer-blocked-loop.test.ts` queues the tail of a report over a real socket while the event loop is blocked and asserts a complete mouse sequence with no lone Escape, both cases failing before the change; it also confirms genuinely late input still yields Escape plus text. Real Warp was not verified.
 - Removal condition: the selected Pi baseline drains queued input before running the sequence timeout, or MCode stops blocking the event loop synchronously while reading input.
+
+## L051. Forward fullscreen focus-in reports to application listeners
+
+- **Product contract.** Returning to a terminal that reports focus should let the application check the active Session for an external Goal change. A draft and its cursor must survive the check.
+- **Cause and minimal change.** The alternate screen consumed `CSI I` before the application listener could see it. The focus-in branch in `tui-alt-screen.ts` now returns `undefined` so later listeners can run. The base input handler still discards unconsumed focus reports before editor dispatch. Focus-out handling for selections and mouse gestures is unchanged.
+- **Impact.** A focus-in report can request a read in either rendering mode. Terminals without focus reporting still get periodic checks while a Goal is visible.
+- **Evidence.** The focus-in cases in `tui-app.test.ts` start with a confirmed empty view, introduce a paused Goal, and assert one read, the new banner, and an unchanged draft and cursor in regular and fullscreen modes.
+- **Removal condition.** Remove the alternate-screen change when the selected Pi baseline forwards focus-in to viewport listeners or provides an equivalent application hook.
