@@ -511,6 +511,25 @@ function hasCommittedContent(
   });
 }
 
+export function commitsVisibleText(event: AssistantMessageEvent): boolean {
+  if (event.type === 'text_delta') {
+    return typeof event.delta === 'string' && event.delta.length > 0;
+  }
+  if (event.type === 'text_end') {
+    return typeof event.content === 'string'
+      ? event.content.length > 0
+      : 'partial' in event && hasCommittedTextContent(event.partial);
+  }
+  return 'partial' in event && hasCommittedTextContent(event.partial);
+}
+
+function hasCommittedTextContent(message: AssistantMessage | undefined): boolean {
+  if (!message || !Array.isArray(message.content)) return false;
+  return message.content.some(
+    (block) => block.type === 'text' && typeof block.text === 'string' && block.text.length > 0,
+  );
+}
+
 export function isFailureMessage(message: AssistantMessage): boolean {
   return message.stopReason === 'error' || message.stopReason === 'aborted';
 }
@@ -1120,6 +1139,7 @@ export type DrainedAttempt =
       event: AssistantMessageEvent;
       message: AssistantMessage;
       spokeVisibleOutput: boolean;
+      spokeVisibleText: boolean;
     }
   | { kind: 'ended' }
   | {
@@ -1128,8 +1148,15 @@ export type DrainedAttempt =
       message: AssistantMessage;
       partial?: AssistantMessage;
       spokeVisibleOutput: boolean;
+      spokeVisibleText: boolean;
     }
-  | { kind: 'thrown'; error: unknown; partial?: AssistantMessage; spokeVisibleOutput: boolean };
+  | {
+      kind: 'thrown';
+      error: unknown;
+      partial?: AssistantMessage;
+      spokeVisibleOutput: boolean;
+      spokeVisibleText: boolean;
+    };
 
 export interface StreamInterruptionVerdict {
   readonly kind?: 'empty_response' | 'reply_loop';
@@ -1150,12 +1177,14 @@ export function streamInterruptionFailure(
     readonly canRetryEmpty: boolean;
     readonly canRetryLoop: boolean;
     readonly everSpokeVisibleOutput?: boolean;
+    readonly everSpokeVisibleText?: boolean;
     readonly recoverVisibleOutput?: boolean;
   },
 ): StreamInterruptionVerdict | undefined {
   if (drained.kind === 'ended') return undefined;
-  const spokeVisible = drained.spokeVisibleOutput || thinkingGuard?.everSpokeVisibleOutput === true;
-  if (spokeVisible && thinkingGuard?.recoverVisibleOutput === false) return undefined;
+  const spokeVisibleText =
+    drained.spokeVisibleText || thinkingGuard?.everSpokeVisibleText === true;
+  if (spokeVisibleText && thinkingGuard?.recoverVisibleOutput === false) return undefined;
   if (drained.kind === 'done') {
     const physical = thinkingGuard?.physical;
     if (!physical || drained.spokeVisibleOutput || !thinkingGuard.canRetryEmpty) return undefined;

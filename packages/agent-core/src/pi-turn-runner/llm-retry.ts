@@ -42,6 +42,7 @@ import {
   captureProviderError,
   classifyCallOutcome,
   commitsOutput,
+  commitsVisibleText,
   createNetworkWaitWindow,
   createRetryBudget,
   checkDeviceConnectivity,
@@ -470,9 +471,10 @@ export interface LLMRetryOptions {
    */
   recoverPartialStream?: boolean;
   /**
-   * Resend a logical request that broke after streaming reasoning/thinking but
-   * before any visible text or tool-call delta was emitted; once visible output
-   * is emitted, later interruptions fail closed unless `recoverPartialStream` is on.
+   * Resend a logical request that broke after streaming reasoning/thinking or
+   * unexecuted tool-call arguments (such as long `run_code` payloads) before
+   * any visible assistant text was emitted; once visible text is emitted,
+   * later interruptions fail closed unless `recoverPartialStream` is on.
    */
   recoverThinkingStream?: boolean;
   observer?: (event: LLMRetryEvent) => void | Promise<void>;
@@ -1726,6 +1728,7 @@ async function forwardCommittedAttempt(
 ): Promise<DrainedAttempt> {
   let partial: AssistantMessage | undefined;
   let spokeVisibleOutput = false;
+  let spokeVisibleText = false;
   try {
     for await (const event of stream) {
       if (event.type === 'start') {
@@ -1740,17 +1743,31 @@ async function forwardCommittedAttempt(
           event,
           message: event.error,
           spokeVisibleOutput,
+          spokeVisibleText,
           ...(partial ? { partial } : {}),
         };
       }
       if (event.type === 'done') {
-        return { kind: 'done', event, message: event.message, spokeVisibleOutput };
+        return {
+          kind: 'done',
+          event,
+          message: event.message,
+          spokeVisibleOutput,
+          spokeVisibleText,
+        };
       }
       if (commitsOutput(event, true)) spokeVisibleOutput = true;
+      if (commitsVisibleText(event)) spokeVisibleText = true;
       push(event);
     }
   } catch (error) {
-    return { kind: 'thrown', error, spokeVisibleOutput, ...(partial ? { partial } : {}) };
+    return {
+      kind: 'thrown',
+      error,
+      spokeVisibleOutput,
+      spokeVisibleText,
+      ...(partial ? { partial } : {}),
+    };
   }
   // No terminal frame: the attempt's own result decides, exactly as before.
   return { kind: 'ended' };
@@ -1881,11 +1898,15 @@ function recoveringStream(
     let facts = firstFacts;
     let suppressStart = false;
     let everSpokeVisibleOutput = false;
+    let everSpokeVisibleText = false;
 
     for (;;) {
       const drained = await forwardCommittedAttempt(stream, suppressStart, push);
       if (drained.kind !== 'ended' && drained.spokeVisibleOutput) {
         everSpokeVisibleOutput = true;
+      }
+      if (drained.kind !== 'ended' && drained.spokeVisibleText) {
+        everSpokeVisibleText = true;
       }
       let donePhysical: AssistantMessage | undefined;
       if (drained.kind === 'done') {
@@ -1914,6 +1935,7 @@ function recoveringStream(
         canRetryLoop:
           loopRetries < recovery.replyGuard.loopRetries && retriesUsed < policy.maxRetries,
         everSpokeVisibleOutput,
+        everSpokeVisibleText,
         recoverVisibleOutput: recovery.recoverVisibleOutput,
       });
       if (!interruption || signalAborted(signal)) {

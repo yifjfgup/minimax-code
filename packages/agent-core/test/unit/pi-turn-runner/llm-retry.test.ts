@@ -34,6 +34,7 @@ import {
   parseContentReviewError,
   withContentReviewErrorShield,
 } from '../../../src/pi-turn-runner/content-review.js';
+import { readAbandonedStreamAttempt } from '../../../src/protocol/stream-reset.js';
 
 function fakeModel(provider = 'fake-provider'): Model<any> {
   return {
@@ -2471,5 +2472,225 @@ describe('unified backoff', () => {
       { status: 'waiting', retryAttempt: 2, maxRetries: 2, error: { reason: 'timeout' } },
       { status: 'recovered', retryAttempt: 2 },
     ]);
+  });
+
+  describe('recoverThinkingStream without recoverPartialStream (ACP / headless surfaces)', () => {
+    function runCodeSuccessStream(): AssistantMessageEventStream {
+      const toolCall = {
+        type: 'toolCall' as const,
+        id: 'tc-retry',
+        name: 'run_code',
+        arguments: { code: 'print("ok")' },
+      };
+      const empty = assistant('stop', []);
+      const final = assistant('toolUse', [toolCall]);
+      return stream(
+        [
+          { type: 'start', partial: empty },
+          { type: 'toolcall_start', contentIndex: 0, partial: final },
+          {
+            type: 'toolcall_delta',
+            contentIndex: 0,
+            delta: '{"code":"print(\\"ok\\")"}',
+            partial: final,
+          },
+          { type: 'toolcall_end', contentIndex: 0, toolCall, partial: final },
+          { type: 'done', reason: 'toolUse', message: final },
+        ],
+        final,
+      );
+    }
+
+    it.each(['net::ERR_CONNECTION_RESET', 'Stream ended without finish_reason'])(
+      'recovers a transient interruption (%s) during unexecuted run_code toolcall_delta before any visible text',
+      async (errorMessage) => {
+        let calls = 0;
+        const observed: LLMRetryEvent[] = [];
+        const partial = assistant('stop', [
+          { type: 'thinking', thinking: 'planning script...' },
+          {
+            type: 'toolCall',
+            id: 'tc-abandoned',
+            name: 'run_code',
+            arguments: { code: 'def solve():' },
+          },
+        ]);
+        const dropped = assistant('error', partial.content, errorMessage);
+        const inner = (async () => {
+          calls += 1;
+          if (calls === 1) {
+            return stream(
+              [
+                { type: 'start', partial: assistant('stop', []) },
+                { type: 'thinking_start', contentIndex: 0, partial },
+                { type: 'thinking_delta', contentIndex: 0, delta: 'planning script...', partial },
+                { type: 'thinking_end', contentIndex: 0, content: 'planning script...', partial },
+                { type: 'toolcall_start', contentIndex: 1, partial },
+                {
+                  type: 'toolcall_delta',
+                  contentIndex: 1,
+                  delta: '{"code":"def solve():',
+                  partial,
+                },
+                { type: 'error', reason: 'error', error: dropped },
+              ],
+              dropped,
+            );
+          }
+          return runCodeSuccessStream();
+        }) as StreamFn;
+
+        const wrapped = withLLMRetry(
+          inner,
+          retryOptions({
+            recoverThinkingStream: true,
+            recoverPartialStream: false,
+            observer: (event: LLMRetryEvent) => observed.push(event),
+          }),
+        );
+        const result = await wrapped(fakeModel('minimax'), CONTEXT, {});
+        const events = await collectEvents(result);
+        const final = await result.result();
+
+        const abandonedAttempts = events
+          .map((event) => readAbandonedStreamAttempt(event))
+          .filter((attempt) => attempt !== undefined);
+        expect(calls).toBe(2);
+        expect(final.stopReason).toBe('toolUse');
+        expect(observed.map((event) => event.status)).toEqual(['waiting', 'recovered']);
+        expect(abandonedAttempts).toHaveLength(1);
+        expect(abandonedAttempts[0]?.content).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'toolCall', id: 'tc-abandoned', name: 'run_code' }),
+          ]),
+        );
+      },
+    );
+
+    it('still fails closed after visible assistant text_delta when recoverPartialStream is off', async () => {
+      let calls = 0;
+      const observed: LLMRetryEvent[] = [];
+      const partial = assistant('stop', [
+        { type: 'text', text: 'Running a quick script now.' },
+        { type: 'toolCall', id: 'tc-after-text', name: 'run_code', arguments: { code: '1 + 1' } },
+      ]);
+      const dropped = assistant('error', partial.content, 'net::ERR_CONNECTION_RESET');
+      const inner = (async () => {
+        calls += 1;
+        return stream(
+          [
+            { type: 'start', partial: assistant('stop', []) },
+            { type: 'text_start', contentIndex: 0, partial },
+            {
+              type: 'text_delta',
+              contentIndex: 0,
+              delta: 'Running a quick script now.',
+              partial,
+            },
+            { type: 'toolcall_start', contentIndex: 1, partial },
+            { type: 'toolcall_delta', contentIndex: 1, delta: '{"code":"1 + 1', partial },
+            { type: 'error', reason: 'error', error: dropped },
+          ],
+          dropped,
+        );
+      }) as StreamFn;
+
+      const wrapped = withLLMRetry(
+        inner,
+        retryOptions({
+          recoverThinkingStream: true,
+          recoverPartialStream: false,
+          observer: (event: LLMRetryEvent) => observed.push(event),
+        }),
+      );
+      const result = await wrapped(fakeModel('minimax'), CONTEXT, {});
+      await collectEvents(result);
+      const final = await result.result();
+
+      expect(calls).toBe(1);
+      expect(final.stopReason).toBe('error');
+      expect(observed).toEqual([]);
+    });
+
+    it('keeps non-recoverable errors fail-closed during toolcall_delta', async () => {
+      let calls = 0;
+      const partial = assistant('stop', [
+        { type: 'toolCall', id: 'tc-1', name: 'run_code', arguments: { code: 'x = 1' } },
+      ]);
+      const dropped = assistant('error', partial.content, 'unknown provider failure');
+      const inner = (async () => {
+        calls += 1;
+        return stream(
+          [
+            { type: 'start', partial: assistant('stop', []) },
+            { type: 'toolcall_start', contentIndex: 0, partial },
+            { type: 'toolcall_delta', contentIndex: 0, delta: '{"code":"x = 1', partial },
+            { type: 'error', reason: 'error', error: dropped },
+          ],
+          dropped,
+        );
+      }) as StreamFn;
+
+      const wrapped = withLLMRetry(
+        inner,
+        retryOptions({
+          recoverThinkingStream: true,
+          recoverPartialStream: false,
+        }),
+      );
+      const result = await wrapped(fakeModel('minimax'), CONTEXT, {});
+      await collectEvents(result);
+      const final = await result.result();
+
+      expect(calls).toBe(1);
+      expect(final.stopReason).toBe('error');
+    });
+
+    it('fails closed if a later attempt emits visible text after recovering a toolcall_delta drop', async () => {
+      let calls = 0;
+      const toolPartial = assistant('stop', [
+        { type: 'toolCall', id: 'tc-1', name: 'run_code', arguments: { code: 'pass' } },
+      ]);
+      const toolDropped = assistant('error', toolPartial.content, 'net::ERR_CONNECTION_RESET');
+      const textPartial = assistant('stop', [{ type: 'text', text: 'Halfway answer' }]);
+      const textDropped = assistant('error', textPartial.content, 'net::ERR_CONNECTION_RESET');
+      const inner = (async () => {
+        calls += 1;
+        if (calls === 1) {
+          return stream(
+            [
+              { type: 'start', partial: assistant('stop', []) },
+              { type: 'toolcall_start', contentIndex: 0, partial: toolPartial },
+              { type: 'toolcall_delta', contentIndex: 0, delta: '{"code":"pass', partial: toolPartial },
+              { type: 'error', reason: 'error', error: toolDropped },
+            ],
+            toolDropped,
+          );
+        }
+        return stream(
+          [
+            { type: 'start', partial: assistant('stop', []) },
+            { type: 'text_start', contentIndex: 0, partial: textPartial },
+            { type: 'text_delta', contentIndex: 0, delta: 'Halfway answer', partial: textPartial },
+            { type: 'error', reason: 'error', error: textDropped },
+          ],
+          textDropped,
+        );
+      }) as StreamFn;
+
+      const wrapped = withLLMRetry(
+        inner,
+        retryOptions({
+          recoverThinkingStream: true,
+          recoverPartialStream: false,
+        }),
+      );
+      const result = await wrapped(fakeModel('minimax'), CONTEXT, {});
+      await collectEvents(result);
+      const final = await result.result();
+
+      expect(calls).toBe(2);
+      expect(final.stopReason).toBe('error');
+    });
   });
 });
