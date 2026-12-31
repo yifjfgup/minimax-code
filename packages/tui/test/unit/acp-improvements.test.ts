@@ -9,7 +9,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createTuiAcpAgent } from '../../src/acp/agent.js';
 import { TUI_ACP_AVAILABLE_COMMANDS } from '../../src/acp/commands.js';
+import { projectTuiAcpHistoryMessage } from '../../src/acp/history-updates.js';
 import type { TuiAcpRuntime } from '../../src/acp/runtime.js';
+import { TuiAcpUpdateProjector } from '../../src/acp/updates.js';
 import { configureTuiRuntimeEnvironment } from '../../src/cli/environment.js';
 import { runTuiCli } from '../../src/cli/main.js';
 import { createTuiProgram } from '../../src/cli/program.js';
@@ -1678,5 +1680,119 @@ describe('ACP improvements reproduction & regression suite', () => {
       { stepId: 'optional_tier', skipped: true },
     ]);
     expect(dismissQuestionnaire).not.toHaveBeenCalled();
+  });
+
+  it('maps preparing/prepared run_code chunks to pending without emitting empty tool_call_update floods', () => {
+    const projector = new TuiAcpUpdateProjector();
+
+    const start = projector.project({
+      type: 'delta',
+      messageId: 'msg-1',
+      toolCalls: [{ id: 'tc-run-code', name: 'run_code', status: 4 }],
+    });
+    const delta1 = projector.project({
+      type: 'delta',
+      messageId: 'msg-1',
+      toolCalls: [{ id: 'tc-run-code', name: 'run_code', status: 4 }],
+    });
+    const delta2 = projector.project({
+      type: 'delta',
+      messageId: 'msg-1',
+      toolCalls: [{ id: 'tc-run-code', name: 'run_code', status: 5 }],
+    });
+    const running = projector.project({
+      type: 'delta',
+      messageId: 'msg-1',
+      toolCalls: [
+        { id: 'tc-run-code', name: 'run_code', status: 1, input: { code: 'print(1)' } },
+      ],
+    });
+    const completed = projector.project({
+      type: 'delta',
+      messageId: 'msg-1',
+      toolCalls: [{ id: 'tc-run-code', name: 'run_code', status: 2, output: '1' }],
+    });
+
+    expect(start).toEqual([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-run-code',
+        title: 'run_code',
+        name: 'run_code',
+        kind: 'execute',
+        status: 'pending',
+      },
+    ]);
+    expect(delta1).toEqual([]);
+    expect(delta2).toEqual([]);
+    expect(running).toEqual([
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-run-code',
+        status: 'in_progress',
+        rawInput: { code: 'print(1)' },
+      },
+    ]);
+    expect(completed).toEqual([
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-run-code',
+        status: 'completed',
+        rawOutput: '1',
+      },
+    ]);
+  });
+
+  it('closes an abandoned preparing tool call as failed and skips abandoned closing frames on history replay', async () => {
+    const liveProjector = new TuiAcpUpdateProjector();
+    const start = liveProjector.project({
+      type: 'delta',
+      messageId: 'msg-abandoned',
+      toolCalls: [{ id: 'tc-abandoned', name: 'run_code', status: 'preparing' }],
+    });
+    const reset = liveProjector.project({
+      type: 'delta',
+      messageId: 'msg-abandoned',
+      toolCalls: [{ id: 'tc-abandoned', name: 'run_code', status: 'failed' }],
+    });
+    expect(start).toMatchObject([{ sessionUpdate: 'tool_call', status: 'pending' }]);
+    expect(reset).toEqual([
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-abandoned',
+        status: 'failed',
+      },
+    ]);
+
+    const historyProjector = new TuiAcpUpdateProjector();
+    const abandonedUpdates = await projectTuiAcpHistoryMessage(
+      {
+        id: 'msg-abandoned',
+        role: 'assistant',
+        thinking: 'partial reasoning',
+        finishReason: 'length',
+        toolCalls: [{ id: 'tc-abandoned', name: 'run_code', status: 'failed' }],
+      },
+      historyProjector,
+    );
+    const truncatedRealReplyUpdates = await projectTuiAcpHistoryMessage(
+      {
+        id: 'msg-truncated-real',
+        role: 'assistant',
+        content: 'Real length-limited answer',
+        finishReason: 'length',
+        usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+      },
+      historyProjector,
+    );
+
+    expect(abandonedUpdates).toEqual([]);
+    expect(truncatedRealReplyUpdates).toEqual([
+      {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg-truncated-real',
+        content: { type: 'text', text: 'Real length-limited answer' },
+      },
+    ]);
   });
 });

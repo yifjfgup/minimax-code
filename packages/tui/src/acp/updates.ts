@@ -1,4 +1,5 @@
 import type * as acp from '@agentclientprotocol/sdk';
+import { isAbandonedStreamClosingMessage } from '@mavis/shared/turn-message-kind';
 
 import {
   buildTuiMessageParts,
@@ -17,6 +18,7 @@ interface AnonymousToolCall {
 
 export class TuiAcpUpdateProjector {
   private readonly toolIds = new Map<string, string>();
+  private readonly toolStatuses = new Map<string, acp.ToolCallStatus | undefined>();
   private readonly anonymousToolCalls = new Map<string, AnonymousToolCall>();
   private readonly anonymousToolCallIdsByIdentity = new Map<string, string>();
   private readonly completedToolIds = new Set<string>();
@@ -59,6 +61,7 @@ export class TuiAcpUpdateProjector {
     message: Extract<TuiStreamEvent, { type: 'message' }>['message'],
   ): acp.SessionUpdate[] {
     if (message.role !== 'assistant') return [];
+    if (isAbandonedStreamClosingMessage(message)) return [];
     if (message.id && this.streamedMessageIds.has(message.id)) return [];
     if (message.id) this.streamedMessageIds.add(message.id);
     return buildTuiMessageParts(message).flatMap((part): acp.SessionUpdate[] => {
@@ -99,8 +102,14 @@ export class TuiAcpUpdateProjector {
     const content = toolContent(tool);
     const locations = toolLocations(tool);
     const rawOutput = tool.output ?? (tool.error === undefined ? undefined : { error: tool.error });
-    const start = (toolCallId: string) =>
-      compact({
+    const hasPayload =
+      tool.input !== undefined ||
+      rawOutput !== undefined ||
+      content !== undefined ||
+      locations !== undefined;
+    const start = (toolCallId: string) => {
+      if (!isTerminalToolStatus(status)) this.toolStatuses.set(toolCallId, status);
+      return compact({
         sessionUpdate: 'tool_call' as const,
         toolCallId,
         title: tool.name,
@@ -112,8 +121,17 @@ export class TuiAcpUpdateProjector {
         content,
         locations,
       });
-    const update = (toolCallId: string) =>
-      compact({
+    };
+    const update = (toolCallId: string): acp.SessionUpdate | undefined => {
+      const previousStatus = this.toolStatuses.get(toolCallId);
+      const statusChanged = status !== undefined && status !== previousStatus;
+      if (!hasPayload && !statusChanged) return undefined;
+      if (isTerminalToolStatus(status)) {
+        this.toolStatuses.delete(toolCallId);
+      } else if (status !== undefined) {
+        this.toolStatuses.set(toolCallId, status);
+      }
+      return compact({
         sessionUpdate: 'tool_call_update' as const,
         toolCallId,
         status,
@@ -122,6 +140,7 @@ export class TuiAcpUpdateProjector {
         content,
         locations,
       });
+    };
 
     if (!tool.id) {
       const resolved = this.resolveAnonymousTool(tool, status);
@@ -187,6 +206,7 @@ export class TuiAcpUpdateProjector {
   }
 
   private forgetAnonymousTool(toolCallId: string): void {
+    this.toolStatuses.delete(toolCallId);
     const candidate = this.anonymousToolCalls.get(toolCallId);
     if (!candidate) return;
     this.anonymousToolCalls.delete(toolCallId);
@@ -248,7 +268,8 @@ export function tuiAcpToolKind(name: string): acp.ToolKind {
     normalized.includes('bash') ||
     normalized.includes('terminal') ||
     normalized.includes('exec') ||
-    normalized.includes('command')
+    normalized.includes('command') ||
+    normalized === 'run_code'
   ) {
     return 'execute';
   }
@@ -258,7 +279,15 @@ export function tuiAcpToolKind(name: string): acp.ToolKind {
 function toolStatus(status: TuiToolCall['status']): acp.ToolCallStatus | undefined {
   if (status === undefined) return undefined;
   const normalized = String(status).toLowerCase();
-  if (normalized === 'pending') return 'pending';
+  if (
+    normalized === 'pending' ||
+    normalized === '4' ||
+    normalized === 'preparing' ||
+    normalized === '5' ||
+    normalized === 'prepared'
+  ) {
+    return 'pending';
+  }
   if (
     normalized === '1' ||
     normalized === 'started' ||
